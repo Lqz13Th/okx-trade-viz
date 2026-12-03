@@ -372,11 +372,16 @@ def fetch_algo_order_detail(
 
 def _recent_fills(
     client: ReadOnlyOKXClient,
+    *,
+    inst_type: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    params: dict[str, Any] = {"limit": 100}
+    if inst_type:
+        params["instType"] = inst_type
     return paginate_backwards(
         client,
         "/api/v5/trade/fills",
-        {"limit": 100},
+        params,
         cursor_field="billId",
         interval_seconds=0.04,
     )
@@ -384,11 +389,13 @@ def _recent_fills(
 
 def _historical_fills(
     client: ReadOnlyOKXClient,
+    *,
+    inst_types: tuple[str, ...] = FILL_HISTORY_INST_TYPES,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     by_inst_type: dict[str, dict[str, Any]] = {}
     errors: list[dict[str, str]] = []
-    for inst_type in FILL_HISTORY_INST_TYPES:
+    for inst_type in inst_types:
         try:
             page_rows, page_quality = paginate_backwards(
                 client,
@@ -415,17 +422,20 @@ def fetch_fills(
     window: TimeWindow,
     *,
     server_now: datetime | None = None,
+    inst_types: tuple[str, ...] = FILL_HISTORY_INST_TYPES,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     as_of = server_now or datetime.now(timezone.utc)
     recent_cutoff_ms = int((as_of - RECENT_FILLS_AGE).timestamp() * 1000)
     source_rows: list[tuple[str, list[dict[str, Any]]]] = []
     sources: dict[str, Any] = {}
     if window.start_ms < recent_cutoff_ms:
-        history_rows, history_quality = _historical_fills(client)
+        history_rows, history_quality = _historical_fills(client, inst_types=inst_types)
         source_rows.append(("fills-history", history_rows))
         sources["fills-history"] = history_quality
     if window.end_ms > recent_cutoff_ms:
-        recent_rows, recent_quality = _recent_fills(client)
+        recent_rows, recent_quality = _recent_fills(
+            client, inst_type=inst_types[0] if len(inst_types) == 1 else None
+        )
         source_rows.append(("fills", recent_rows))
         sources["fills"] = recent_quality
 
@@ -477,6 +487,7 @@ def fetch_bills(
     window: TimeWindow,
     *,
     server_now: datetime | None = None,
+    inst_type: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     as_of = server_now or datetime.now(timezone.utc)
     recent_cutoff_ms = int((as_of - RECENT_BILLS_AGE).timestamp() * 1000)
@@ -491,6 +502,7 @@ def fetch_bills(
                 "begin": window.start_ms,
                 "end": archive_end - 1,
                 "limit": 100,
+                **({"instType": inst_type} if inst_type else {}),
             },
             cursor_field="billId",
             interval_seconds=0.41,
@@ -501,7 +513,7 @@ def fetch_bills(
         rows, page_quality = paginate_backwards(
             client,
             "/api/v5/account/bills",
-            {"limit": 100},
+            {"limit": 100, **({"instType": inst_type} if inst_type else {})},
             cursor_field="billId",
             interval_seconds=0.21,
         )
@@ -547,8 +559,9 @@ def fetch_orders(
     observed_inst_types: set[str],
     *,
     server_now: datetime | None = None,
+    inst_types: tuple[str, ...] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    inst_types = list(STANDARD_INST_TYPES)
+    inst_types = list(inst_types or STANDARD_INST_TYPES)
     for value in sorted(observed_inst_types):
         if value and value not in inst_types:
             inst_types.append(value)
@@ -689,7 +702,12 @@ def fetch_instruments(
     return instruments, errors
 
 
-def collect_account_data(client: ReadOnlyOKXClient, window: TimeWindow) -> dict[str, Any]:
+def collect_account_data(
+    client: ReadOnlyOKXClient,
+    window: TimeWindow,
+    *,
+    inst_types: tuple[str, ...] = FILL_HISTORY_INST_TYPES,
+) -> dict[str, Any]:
     clock_offset_ms = client.sync_clock()
     server_now = datetime.now(timezone.utc) + timedelta(milliseconds=clock_offset_ms)
     if window.end > server_now + timedelta(minutes=5):
@@ -717,13 +735,18 @@ def collect_account_data(client: ReadOnlyOKXClient, window: TimeWindow) -> dict[
         stable_identity = f"api-key:{client.settings.api_key}"
     account_fingerprint = hashlib.sha256(stable_identity.encode("utf-8")).hexdigest()
 
-    fills, fills_quality = fetch_fills(client, window, server_now=server_now)
-    bills, bills_quality = fetch_bills(client, window, server_now=server_now)
+    fills, fills_quality = fetch_fills(client, window, server_now=server_now, inst_types=inst_types)
+    bills, bills_quality = fetch_bills(
+        client,
+        window,
+        server_now=server_now,
+        inst_type=inst_types[0] if len(inst_types) == 1 else None,
+    )
     observed_types = {str(row.get("instType", "")) for row in fills}
     orders, orders_quality = fetch_orders(
         client,
         window,
-        observed_types,
+        tuple(sorted(observed_types)) if len(inst_types) != 1 else inst_types,
         server_now=server_now,
     )
     algo_orders, algo_orders_quality = fetch_algo_order_history(

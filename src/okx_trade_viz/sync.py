@@ -39,7 +39,14 @@ def _first_order_gap(path: Path, start_ms: int, end_ms: int) -> int | None:
     return gaps[0]["start_ms"] if gaps else None
 
 
-def refresh_account(root: Path, env_file: Path, days: int, now: datetime) -> Path:
+def refresh_account(
+    root: Path,
+    env_file: Path,
+    days: int,
+    now: datetime,
+    *,
+    inst_types: tuple[str, ...] | None = None,
+) -> Path:
     """Refresh account and order archives, returning the new position snapshot."""
     now_ms = round(now.timestamp() * 1000)
     start_ms = now_ms - days * DAY_MS
@@ -58,7 +65,7 @@ def refresh_account(root: Path, env_file: Path, days: int, now: datetime) -> Pat
     end = now.astimezone(TZ)
     window = TimeWindow(start=start, end=end, timezone=str(TZ))
     client = client_from_env(env_file)
-    bundle = collect_account_data(client, window)
+    bundle = collect_account_data(client, window, inst_types=inst_types or ("SWAP",))
     run_id = start.strftime("%Y%m%dT%H%M%S%z") + "_to_" + end.strftime("%Y%m%dT%H%M%S%z")
     raw_path = private_directory(root / "data" / run_id) / "raw.json"
     write_private_json(raw_path, bundle)
@@ -79,7 +86,17 @@ def refresh_account(root: Path, env_file: Path, days: int, now: datetime) -> Pat
     ).import_raw_snapshot(raw_path)
     print(f"ORDER_ARCHIVE_IMPORTED: {imported}", flush=True)
     if (
-        order_archive_cli.main(["once", "--env-file", str(env_file), "--database", str(order_db)])
+        order_archive_cli.main(
+            [
+                "once",
+                "--env-file",
+                str(env_file),
+                "--database",
+                str(order_db),
+                "--inst-type",
+                "SWAP",
+            ]
+        )
         != 0
     ):
         raise RuntimeError("Current order scan failed; no images were rendered")
