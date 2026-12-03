@@ -120,13 +120,15 @@ def _request_page(inst_id: str, bar: str, after_ms: int, relay: str | None) -> l
     raise RuntimeError(f"Could not fetch {inst_id} {bar} candles from OKX: {error}") from error
 
 
-def _normalize_candle(raw: Any, bar_ms: int, asof_ms: int) -> dict[str, int | float] | None:
+def _normalize_candle(
+    raw: Any, bar_ms: int, asof_ms: int, *, include_incomplete: bool = False
+) -> dict[str, int | float] | None:
     if not isinstance(raw, list) or len(raw) < 9:
         raise ValueError("OKX history-candles row is incomplete")
-    if str(raw[8]) != "1":
+    if not include_incomplete and str(raw[8]) != "1":
         return None
     ts = int(raw[0])
-    if ts + bar_ms > asof_ms:
+    if not include_incomplete and ts + bar_ms > asof_ms:
         return None
     values = [float(raw[index]) for index in (1, 2, 3, 4, 5)]
     if not all(math.isfinite(value) for value in values):
@@ -145,11 +147,16 @@ def _normalize_candle(raw: Any, bar_ms: int, asof_ms: int) -> dict[str, int | fl
 
 
 def _validate_window(
-    candles: list[dict[str, Any]], bar: str, count: int, asof_ms: int
+    candles: list[dict[str, Any]],
+    bar: str,
+    count: int,
+    asof_ms: int,
+    *,
+    include_incomplete: bool = False,
 ) -> list[dict[str, Any]]:
     """Return exactly the requested, contiguous, last-complete window."""
     bar_ms = BAR_MS[bar]
-    last_open_ms = bar_floor(bar, asof_ms) - bar_ms
+    last_open_ms = bar_floor(bar, asof_ms) - (0 if include_incomplete else bar_ms)
     by_ts: dict[int, dict[str, Any]] = {}
     for candle in candles:
         ts = int(candle["ts"])
@@ -166,14 +173,23 @@ def _validate_window(
     return [by_ts[ts] for ts in needed]
 
 
-def _load_cache(cache_path: Path, inst_id: str, bar: str, asof_ms: int) -> list[dict[str, Any]]:
+def _load_cache(
+    cache_path: Path,
+    inst_id: str,
+    bar: str,
+    asof_ms: int,
+    *,
+    include_incomplete: bool = False,
+) -> list[dict[str, Any]]:
     payload = json.loads(cache_path.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         raise TypeError("Cache root is not an object")
     if payload.get("inst_id") != inst_id or payload.get("bar") != bar:
         raise ValueError("Cache instrument/bar does not match the request")
-    if payload.get("source") != MARKET_ENDPOINT or payload.get("complete_only") is not True:
+    if payload.get("source") != MARKET_ENDPOINT:
         raise ValueError("Cache source or completion metadata is invalid")
+    if payload.get("include_incomplete", False) is not include_incomplete:
+        raise ValueError("Cache completion mode does not match the request")
     if not isinstance(payload.get("fetched_at_utc"), str):
         raise TypeError("Cache is missing fetched_at_utc")
     raw_candles = payload.get("candles")
@@ -192,7 +208,7 @@ def _load_cache(cache_path: Path, inst_id: str, bar: str, asof_ms: int) -> list[
             "close": float(raw["close"]),
             "volume": float(raw["volume"]),
         }
-        if ts + BAR_MS[bar] > asof_ms:
+        if not include_incomplete and ts + BAR_MS[bar] > asof_ms:
             # A cache can cover later dates; these rows are not part of this
             # historical setup and cannot influence its displayed context.
             continue
@@ -206,14 +222,22 @@ def _load_cache(cache_path: Path, inst_id: str, bar: str, asof_ms: int) -> list[
     return normalized
 
 
-def _write_cache(cache_path: Path, inst_id: str, bar: str, candles: list[dict[str, Any]]) -> None:
+def _write_cache(
+    cache_path: Path,
+    inst_id: str,
+    bar: str,
+    candles: list[dict[str, Any]],
+    *,
+    include_incomplete: bool = False,
+) -> None:
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "inst_id": inst_id,
         "bar": bar,
         "source": MARKET_ENDPOINT,
         "fetched_at_utc": datetime.now(UTC).isoformat(timespec="seconds"),
-        "complete_only": True,
+        "complete_only": not include_incomplete,
+        "include_incomplete": include_incomplete,
         "candles": candles,
     }
     # A failed refresh must not leave a half-written cache behind.
@@ -242,6 +266,7 @@ def load_or_fetch_candles(
     *,
     refresh: bool = False,
     relay: str | None = None,
+    include_incomplete: bool = False,
 ) -> list[dict]:
     """Return ``count`` consecutive completed candles ending before ``asof_ms``.
 
@@ -262,8 +287,12 @@ def load_or_fetch_candles(
 
     if not refresh:
         try:
-            cached = _load_cache(cache_path, inst_id, bar, asof_ms)
-            return _validate_window(cached, bar, count, asof_ms)
+            cached = _load_cache(
+                cache_path, inst_id, bar, asof_ms, include_incomplete=include_incomplete
+            )
+            return _validate_window(
+                cached, bar, count, asof_ms, include_incomplete=include_incomplete
+            )
         except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
             raise RuntimeError(
                 f"No sufficient validated local candle cache at {cache_path}: {exc}. "
@@ -271,7 +300,7 @@ def load_or_fetch_candles(
             ) from exc
 
     bar_ms = BAR_MS[bar]
-    cursor = bar_floor(bar, asof_ms)
+    cursor = bar_floor(bar, asof_ms) + (bar_ms if include_incomplete else 0)
     candles: dict[int, dict[str, Any]] = {}
     max_pages = (count + PAGE_LIMIT - 1) // PAGE_LIMIT + 3
     for _ in range(max_pages):
@@ -284,7 +313,7 @@ def load_or_fetch_candles(
                 raise ValueError("OKX history-candles row is incomplete")
             ts = int(raw[0])
             oldest = ts if oldest is None else min(oldest, ts)
-            candle = _normalize_candle(raw, bar_ms, asof_ms)
+            candle = _normalize_candle(raw, bar_ms, asof_ms, include_incomplete=include_incomplete)
             if candle is not None:
                 prior = candles.get(ts)
                 if prior is not None and prior != candle:
@@ -293,16 +322,34 @@ def load_or_fetch_candles(
         if oldest is None or oldest >= cursor:
             raise RuntimeError(f"OKX candle pagination stalled at {cursor}")
         try:
-            selected = _validate_window(list(candles.values()), bar, count, asof_ms)
+            selected = _validate_window(
+                list(candles.values()),
+                bar,
+                count,
+                asof_ms,
+                include_incomplete=include_incomplete,
+            )
         except ValueError:
             cursor = oldest
             continue
-        _write_cache(cache_path, inst_id, bar, sorted(candles.values(), key=lambda row: row["ts"]))
+        _write_cache(
+            cache_path,
+            inst_id,
+            bar,
+            sorted(candles.values(), key=lambda row: row["ts"]),
+            include_incomplete=include_incomplete,
+        )
         return selected
 
     # Do not write an incomplete or gapped series as a supposedly usable cache.
     try:
-        _validate_window(list(candles.values()), bar, count, asof_ms)
+        _validate_window(
+            list(candles.values()),
+            bar,
+            count,
+            asof_ms,
+            include_incomplete=include_incomplete,
+        )
     except ValueError as exc:
         raise RuntimeError(
             f"OKX did not provide a contiguous {count}-bar {bar} window: {exc}"

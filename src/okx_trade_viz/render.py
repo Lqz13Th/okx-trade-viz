@@ -13,6 +13,8 @@ import hashlib
 import json
 import sqlite3
 import stat
+import time
+from contextlib import closing
 from decimal import Decimal, InvalidOperation
 from datetime import UTC, datetime
 from pathlib import Path
@@ -94,7 +96,12 @@ def _live_snapshot(raw_path: Path, archive_end_ms: int) -> dict:
     }
 
 
-def _verify_fill_gap(env_file: Path, archive_end_ms: int, snapshot: dict) -> dict:
+def _verify_fill_gap(
+    env_file: Path,
+    archive_end_ms: int,
+    snapshot: dict,
+    allowed_instruments: set[str] | None = None,
+) -> dict:
     """Prove no trade changed the account between fill and position snapshots."""
     asof_ms = int(snapshot["positions_as_of_ms"])
     if asof_ms < archive_end_ms:
@@ -107,6 +114,17 @@ def _verify_fill_gap(env_file: Path, archive_end_ms: int, snapshot: dict) -> dic
     fills, quality = fetch_fills(sync.client_from_env(env_file), window)
     if not quality.get("complete_for_window"):
         raise ValueError("Could not verify fills between archive and position snapshots")
+    observed_fill_count = len(fills)
+    if allowed_instruments is not None:
+        fills = [
+            fill
+            for fill in fills
+            if str(fill.get("instId", "")) in allowed_instruments
+            and (
+                str(fill.get("instType", "")).upper() == "SWAP"
+                or str(fill.get("instId", "")).upper().endswith("-SWAP")
+            )
+        ]
     if fills:
         raise ValueError(
             f"{len(fills)} fill(s) occurred between archive and position snapshots; "
@@ -116,6 +134,8 @@ def _verify_fill_gap(env_file: Path, archive_end_ms: int, snapshot: dict) -> dic
         "start": _stamp(archive_end_ms),
         "end": snapshot["positions_as_of"],
         "fills": 0,
+        "observed_fills": observed_fill_count,
+        "filtered_out_fills": observed_fill_count - len(fills),
         "api_complete": True,
     }
 
@@ -140,29 +160,6 @@ def _reconcile_position_snapshot(
         if remaining < 0 or trade["side"] not in inferred:
             raise ValueError(f"Invalid reconstructed position for {instrument}")
         inferred[trade["side"]] += remaining
-    live = _live_position_totals(instrument, positions)
-    for side in ("long", "short"):
-        if abs(inferred[side] - live[side]) > POSITION_TOLERANCE:
-            raise ValueError(
-                f"Position mismatch for {instrument} {side}: "
-                f"fills={inferred[side]}, OKX snapshot={live[side]}"
-            )
-    return {
-        "instrument": instrument,
-        "long_contracts": str(live["long"]),
-        "short_contracts": str(live["short"]),
-        "matched": True,
-    }
-
-
-def _live_position_totals(instrument: str, positions: list[dict]) -> dict[str, Decimal]:
-    """Return the current OKX contract totals for one instrument.
-
-    This is deliberately calculated from the freshly fetched position snapshot,
-    never from the archived fills.  A missing row therefore means the account is
-    flat, which is the distinction that prevents an old partial-position report
-    from being presented as current.
-    """
     live = {"long": Decimal(0), "short": Decimal(0)}
     for row in positions:
         if row.get("instId") != instrument:
@@ -175,17 +172,17 @@ def _live_position_totals(instrument: str, positions: list[dict]) -> dict[str, D
             live[side] += abs(amount)
         else:
             raise ValueError(f"Unknown OKX position side for {instrument}: {side!r}")
-    return live
-
-
-def _live_position_summary(instrument: str, positions: list[dict]) -> dict:
-    """Make the current API position state auditable in the report manifest."""
-    totals = _live_position_totals(instrument, positions)
+    for side in ("long", "short"):
+        if abs(inferred[side] - live[side]) > POSITION_TOLERANCE:
+            raise ValueError(
+                f"Position mismatch for {instrument} {side}: "
+                f"fills={inferred[side]}, OKX snapshot={live[side]}"
+            )
     return {
         "instrument": instrument,
-        "long_contracts": str(totals["long"]),
-        "short_contracts": str(totals["short"]),
-        "flat": totals["long"] == 0 and totals["short"] == 0,
+        "long_contracts": str(live["long"]),
+        "short_contracts": str(live["short"]),
+        "matched": True,
     }
 
 
@@ -298,7 +295,14 @@ def _has_recent_activity(trade: dict, start_ms: int, end_ms: int) -> bool:
     )
 
 
-def _view_window(trade: dict, bar: str, pre_bars: int, asof_ms: int) -> tuple[int, int, int, int]:
+def _view_window(
+    trade: dict,
+    bar: str,
+    pre_bars: int,
+    asof_ms: int,
+    *,
+    include_incomplete: bool = False,
+) -> tuple[int, int, int, int]:
     bar_ms = BAR_MS[bar]
     entry_ms = int(trade["entry_ms"])
     event_end = (
@@ -311,8 +315,10 @@ def _view_window(trade: dict, bar: str, pre_bars: int, asof_ms: int) -> tuple[in
     start_ms = bar_floor(bar, entry_ms) - pre_bars * bar_ms
     # A closed position stops its shaded exposure at exit, but market candles
     # continue through the most recent complete bar at the archive snapshot.
-    fetch_asof_ms = bar_floor(bar, asof_ms)
-    count = (fetch_asof_ms - start_ms) // bar_ms
+    current_open_ms = bar_floor(bar, asof_ms)
+    fetch_asof_ms = asof_ms if include_incomplete else current_open_ms
+    last_open_ms = current_open_ms if include_incomplete else current_open_ms - bar_ms
+    count = (last_open_ms - start_ms) // bar_ms + 1
     if count < pre_bars or count > MAX_VIEW_CANDLES:
         raise ViewLengthError(f"{count} complete {bar} candles (maximum {MAX_VIEW_CANDLES})")
     plot_end_ms = asof_ms + max(bar_ms, round((asof_ms - start_ms) * 0.12))
@@ -323,8 +329,22 @@ def _metric_label(trade: dict) -> str:
     return chart._single_trade_metric(trade)
 
 
+def _latest_market_time(env_file: Path, fallback_ms: int) -> int:
+    """Read the OKX server clock for the live candle snapshot."""
+    client = sync.client_from_env(env_file)
+    rows = client.get("/api/v5/public/time", authenticated=False)
+    if not rows or not str(rows[0].get("ts", "")).isdigit():
+        raise ValueError("OKX public time response has no valid ts")
+    market_ms = int(rows[0]["ts"])
+    if market_ms < fallback_ms:
+        raise ValueError(
+            f"OKX public time {market_ms} is older than archive timestamp {fallback_ms}"
+        )
+    return market_ms
+
+
 def _archive_window(fills_db: Path, days: int) -> tuple[int, int, int, list[str]]:
-    with sqlite3.connect(f"{fills_db.resolve().as_uri()}?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(f"{fills_db.resolve().as_uri()}?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
         end_ms = db.execute("SELECT MAX(end_ms) FROM coverage WHERE entity = 'fills'").fetchone()[0]
         first_fill_ms = db.execute(
@@ -339,11 +359,19 @@ def _archive_window(fills_db: Path, days: int) -> tuple[int, int, int, list[str]
         ]
         if _coverage_gaps(coverage, start_ms, int(end_ms)):
             raise ValueError("The requested window has gaps in the fill archive")
+        # This visualizer reconstructs perp trades. The same OKX account may
+        # also contain spot fills from a separate market-making strategy (for
+        # example USDC-USDT), and validating those instruments can block a
+        # requested BTC perp render when their order archive is incomplete.
+        # Prefer the recorded OKX instType and retain the suffix fallback for
+        # older fill snapshots that predate that field.
         instruments = [
             str(row[0])
             for row in db.execute(
                 "SELECT DISTINCT json_extract(payload_json, '$.instId') FROM fills "
                 "WHERE active = 1 AND timestamp_ms >= ? AND timestamp_ms < ? "
+                "AND (UPPER(COALESCE(json_extract(payload_json, '$.instType'), '')) = 'SWAP' "
+                "OR json_extract(payload_json, '$.instId') LIKE '%-SWAP') "
                 "ORDER BY 1",
                 (start_ms, int(end_ms)),
             )
@@ -422,14 +450,29 @@ def _load_candles(
     *,
     offline: bool,
     relay: str | None,
+    include_incomplete: bool = False,
 ) -> list[dict]:
     try:
-        return load_or_fetch_candles(instrument, bar, count, fetch_asof_ms, cache)
+        return load_or_fetch_candles(
+            instrument,
+            bar,
+            count,
+            fetch_asof_ms,
+            cache,
+            include_incomplete=include_incomplete,
+        )
     except RuntimeError as exc:
         if offline or "No sufficient validated local candle cache" not in str(exc):
             raise
         return load_or_fetch_candles(
-            instrument, bar, count, fetch_asof_ms, cache, refresh=True, relay=relay
+            instrument,
+            bar,
+            count,
+            fetch_asof_ms,
+            cache,
+            refresh=True,
+            relay=relay,
+            include_incomplete=include_incomplete,
         )
 
 
@@ -498,23 +541,38 @@ def main(argv: list[str] | None = None) -> None:
             f"{imported.candle_files} candle caches -> {imported.destination_root}",
             flush=True,
         )
-    raw_path = None
-    if not args.offline:
-        env_file = args.env_file.expanduser().resolve()
-        raw_path = _refresh_account(root, env_file, args.days, datetime.now(UTC))
     fills_db = root / "data" / "archive.sqlite3"
     orders_db = root / "data" / "orders.sqlite3"
-    start_ms, end_ms, first_fill_ms, instruments = _archive_window(fills_db, args.days)
+    requested_instruments = {inst.upper() for inst in args.instrument or []}
+    raw_path = None
+    snapshot = None
+    fill_gap_check = None
+    if not args.offline:
+        env_file = args.env_file.expanduser().resolve()
+        for attempt in range(3):
+            raw_path = _refresh_account(root, env_file, args.days, datetime.now(UTC))
+            start_ms, end_ms, first_fill_ms, instruments = _archive_window(fills_db, args.days)
+            snapshot = _live_snapshot(raw_path, end_ms)
+            try:
+                allowed_gap_instruments = requested_instruments or set(instruments)
+                fill_gap_check = _verify_fill_gap(
+                    env_file, end_ms, snapshot, allowed_gap_instruments
+                )
+                break
+            except ValueError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.5)
+    else:
+        start_ms, end_ms, first_fill_ms, instruments = _archive_window(fills_db, args.days)
     if verified_raw_order_coverage(orders_db, start_ms, end_ms)["gaps"]:
         raise ValueError("The requested window has gaps in verified account-wide order scans")
     if not instruments:
         raise ValueError("No fill activity in the requested archive window")
-    requested_instruments = {inst.upper() for inst in args.instrument or []}
     unknown_instruments = requested_instruments.difference(instruments)
     if unknown_instruments:
         parser.error("No recent fill activity for: " + ", ".join(sorted(unknown_instruments)))
-    snapshot = _live_snapshot(raw_path, end_ms) if raw_path is not None else None
-    fill_gap_check = _verify_fill_gap(env_file, end_ms, snapshot) if snapshot is not None else None
+    market_asof_ms = _latest_market_time(env_file, end_ms) if snapshot is not None else end_ms
     prepared = []
     reconciliations = []
     for instrument in instruments:
@@ -544,24 +602,16 @@ def main(argv: list[str] | None = None) -> None:
         "requested_instruments": sorted(requested_instruments) if requested_instruments else None,
         "window_start": _stamp(start_ms),
         "archive_asof": _stamp(end_ms),
+        "market_asof": _stamp(market_asof_ms),
         "account_sources": {
             "fills_db": str(fills_db),
             "fills_db_sha256": _sha256(fills_db),
             "orders_db": str(orders_db),
             "orders_db_sha256": _sha256(orders_db),
             "mode": "live_refreshed" if snapshot is not None else "offline_archive_only",
-            "live_api_refresh_required": snapshot is not None,
             "position_snapshot": snapshot["raw_path"] if snapshot is not None else None,
             "position_snapshot_sha256": snapshot["raw_sha256"] if snapshot is not None else None,
             "positions_as_of": snapshot["positions_as_of"] if snapshot is not None else None,
-            "live_position_summaries": (
-                [
-                    _live_position_summary(instrument, snapshot["positions"])
-                    for instrument in instruments
-                ]
-                if snapshot is not None
-                else None
-            ),
             "fill_gap_check": fill_gap_check,
             "position_reconciliation": reconciliations,
         },
@@ -583,8 +633,9 @@ def main(argv: list[str] | None = None) -> None:
                 "evidence after an exit gives R UNAVAILABLE."
             ),
             "candles": (
-                "completed public OKX candles through archive_asof, including after a full "
-                "exit; candle timestamps are placed at their close time"
+                "Live mode includes the current forming OKX candle through market_asof; "
+                "offline mode uses completed candles only. Candle timestamps are placed "
+                "at their close time"
             ),
         },
         "trades": [],
@@ -592,10 +643,10 @@ def main(argv: list[str] | None = None) -> None:
     index = [
         f"# Recent {args.days}-day trades",
         "",
-        f"Window: {_stamp(start_ms)} to {_stamp(end_ms)} (end exclusive).",
+        f"Account window: {_stamp(start_ms)} to {_stamp(end_ms)} (end exclusive).",
+        f"Market candles fetched through {_stamp(market_asof_ms)}.",
         (
-            f"OKX positions fetched from the API at {snapshot['positions_as_of']}; "
-            "the report must not be treated as current after this snapshot."
+            f"OKX positions verified at {snapshot['positions_as_of']}."
             if snapshot is not None
             else "Offline archive only; current positions were not checked."
         ),
@@ -639,11 +690,6 @@ def main(argv: list[str] | None = None) -> None:
                 "unrealized_pnl_quote": trade["unrealized_pnl_quote"],
                 "realized_price_r": trade["realized_price_r"],
                 "net_r": trade["net_r"],
-                "live_position": (
-                    _live_position_summary(instrument, snapshot["positions"])
-                    if snapshot is not None
-                    else None
-                ),
                 "plan_provenance": trade["plan_provenance"],
                 "entry_price": trade["entry_price"],
                 "tp_price": trade["tp_price"],
@@ -660,7 +706,11 @@ def main(argv: list[str] | None = None) -> None:
             for view_slug, bar, pre_bars in view_specs:
                 try:
                     plot_start, plot_end, count, fetch_asof = _view_window(
-                        trade, bar, pre_bars, end_ms
+                        trade,
+                        bar,
+                        pre_bars,
+                        market_asof_ms,
+                        include_incomplete=not args.offline,
                     )
                 except ViewLengthError as exc:
                     item["skipped_views"].append(
@@ -688,6 +738,7 @@ def main(argv: list[str] | None = None) -> None:
                     cache,
                     offline=args.offline,
                     relay=args.relay,
+                    include_incomplete=not args.offline,
                 )
                 image_path = trade_dir / f"{view_slug}.png"
                 chart.render_chart(
@@ -703,7 +754,7 @@ def main(argv: list[str] | None = None) -> None:
                     single_trade=True,
                     view_label=f"PRE {view_slug.rsplit('-', 1)[-1].upper()}",
                     evidence_end_ms=(
-                        int(trade["exit_ms"]) if trade["status"] == "closed" else end_ms
+                        int(trade["exit_ms"]) if trade["status"] == "closed" else market_asof_ms
                     ),
                 )
                 image_path.chmod(0o600)

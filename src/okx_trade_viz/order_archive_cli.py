@@ -123,6 +123,7 @@ def _parser() -> argparse.ArgumentParser:
     once.add_argument("--max-reconcile-per-run", type=int, default=10)
     once.add_argument("--max-algo-reconcile-per-run", type=int, default=10)
     once.add_argument("--detail-request-interval-seconds", type=float, default=0.25)
+    once.add_argument("--inst-type", choices=PENDING_INST_TYPES, default="SWAP")
 
     status = subparsers.add_parser("status", help="read local archive status")
     status.add_argument(
@@ -348,7 +349,7 @@ def _run_once(args: argparse.Namespace) -> int:
 
     pending_started_ms = _now_ms()
     try:
-        pending_rows = fetch_pending_orders(client, inst_types=PENDING_INST_TYPES)
+        pending_rows = fetch_pending_orders(client, inst_types=(args.inst_type,))
         pending_observed_ms = fetch_server_time_ms(client)
         pending_result = archive.record_pending_scan(
             pending_rows,
@@ -367,7 +368,9 @@ def _run_once(args: argparse.Namespace) -> int:
 
     algo_pending_started_ms = _now_ms()
     try:
-        algo_pending_rows, algo_pending_quality = fetch_pending_algo_orders(client)
+        algo_pending_rows, algo_pending_quality = fetch_pending_algo_orders(
+            client, inst_type=args.inst_type
+        )
         algo_pending_observed_ms = fetch_server_time_ms(client)
         algo_pending_result = archive.record_algo_pending_scan(
             algo_pending_rows,
@@ -444,7 +447,7 @@ def _run_once(args: argparse.Namespace) -> int:
         history_rows, history_quality = fetch_orders(
             client,
             TimeWindow(start=start, end=end, timezone="UTC"),
-            set(PENDING_INST_TYPES),
+            (args.inst_type,),
             server_now=end,
         )
         history_complete = history_quality.get("complete") is True
@@ -473,6 +476,7 @@ def _run_once(args: argparse.Namespace) -> int:
             client,
             TimeWindow(start=algo_start, end=algo_end, timezone="UTC"),
             server_now=algo_end,
+            inst_type=args.inst_type,
         )
         algo_history_complete = algo_history_quality.get("complete_for_window") is True
         archive.record_algo_history_scan(
