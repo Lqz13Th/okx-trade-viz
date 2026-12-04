@@ -622,9 +622,7 @@ def main(argv: list[str] | None = None) -> None:
         "",
         f"Account window: {_stamp(start_ms)} to {_stamp(end_ms)} (end exclusive).",
         f"Market candles fetched through {_stamp(market_asof_ms)}.",
-        (
-            f"OKX positions verified at {snapshot['positions_as_of']}."
-        ),
+        (f"OKX positions verified at {snapshot['positions_as_of']}."),
         (
             "One position per image. Paired bands show recorded TP/SL price distances; "
             "their shared opacity fades on partial exits and stops after a full exit. "

@@ -86,9 +86,7 @@ def _single_tp_levels(trade: dict) -> list[float]:
     entry = float(trade["entry_price"])
     side = 1 if trade["side"] == "long" else -1
     favorable_exits = {
-        float(group["price"])
-        for group in _single_exit_groups(trade)
-        if group["kind"] == "tp"
+        float(group["price"]) for group in _single_exit_groups(trade) if group["kind"] == "tp"
     }
     if favorable_exits:
         levels = favorable_exits | {
@@ -239,16 +237,16 @@ def _single_exit_groups(trade: dict) -> list[dict]:
     for group in groups.values():
         if group["size"] > 0:
             group["price"] = group["notional"] / group["size"]
-        group["kind"] = (
-            "tp" if (group["price"] - entry) * side > 0 else "sl"
-        )
+        group["kind"] = "tp" if (group["price"] - entry) * side > 0 else "sl"
         del group["notional"]
         del group["intent"]
         result.append(group)
     return sorted(result, key=lambda item: (item["time_ms"], item["price"]))
 
 
-def _single_exit_caption(group: dict, initial_size: float | None, *, multiple: bool, status: str) -> str:
+def _single_exit_caption(
+    group: dict, initial_size: float | None, *, multiple: bool, status: str
+) -> str:
     """Name one logical exit by realized outcome, with partial size when useful."""
     label = str(group.get("kind") or "exit").upper()
     if initial_size and (multiple or status != "closed"):

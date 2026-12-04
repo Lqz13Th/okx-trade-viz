@@ -71,9 +71,10 @@ class RenderContractTests(unittest.TestCase):
         self.assertGreater(count, 24)
 
     def test_report_candle_loader_always_refreshes_public_data(self) -> None:
-        with TemporaryDirectory() as directory, patch.object(
-            render, "load_or_fetch_candles", return_value=[]
-        ) as loader:
+        with (
+            TemporaryDirectory() as directory,
+            patch.object(render, "load_or_fetch_candles", return_value=[]) as loader,
+        ):
             self.assertEqual(
                 render._load_candles(
                     "BTC-USDT-SWAP",

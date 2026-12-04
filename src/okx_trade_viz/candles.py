@@ -313,9 +313,7 @@ def load_or_fetch_candles(
                 raise ValueError("OKX history-candles row is incomplete")
             ts = int(raw[0])
             oldest = ts if oldest is None else min(oldest, ts)
-            candle = _normalize_candle(
-                raw, bar_ms, asof_ms, include_incomplete=include_incomplete
-            )
+            candle = _normalize_candle(raw, bar_ms, asof_ms, include_incomplete=include_incomplete)
             if candle is not None:
                 prior = candles.get(ts)
                 if prior is not None and prior != candle:
