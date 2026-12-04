@@ -46,7 +46,6 @@ class CLIContractTests(unittest.TestCase):
         for option in (
             "--days",
             "--instrument",
-            "--offline",
             "--env-file",
             "--data-dir",
             "--import-from",
@@ -57,14 +56,19 @@ class CLIContractTests(unittest.TestCase):
             self.assertIn(option, result.stdout)
 
     def test_exact_bars_and_structure_cannot_be_combined(self) -> None:
-        result = _run_cli("--offline", "--bars", "15m", "--structure")
+        result = _run_cli("--bars", "15m", "--structure")
         self.assertEqual(result.returncode, 2)
         self.assertIn("not allowed with argument", result.stderr)
 
     def test_nonpositive_day_count_is_rejected_before_data_access(self) -> None:
-        result = _run_cli("--offline", "--days", "0")
+        result = _run_cli("--days", "0")
         self.assertEqual(result.returncode, 2)
         self.assertIn("--days", result.stderr)
+
+    def test_offline_mode_is_rejected(self) -> None:
+        result = _run_cli("--offline", "--days", "3")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("unrecognized arguments: --offline", result.stderr)
 
 
 if __name__ == "__main__":

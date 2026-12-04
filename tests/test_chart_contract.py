@@ -167,6 +167,61 @@ class ChartContractTests(unittest.TestCase):
             "TP2 +2.35R / 25% FILLED",
         )
 
+    def test_stop_triggered_fills_are_one_logical_loss_exit(self) -> None:
+        trade = {
+            "side": "short",
+            "entry_price": 100.0,
+            "sl_price": 105.0,
+            "tp_price": 90.0,
+            "sl_orders": [{"trigger_order_id": "stop-exit", "price": 103.0}],
+            "tp_orders": [
+                {"id": "tp-1", "price": 95.0, "state": "canceled"},
+                {"id": "tp-2", "price": 90.0, "state": "canceled"},
+            ],
+            "exit_fills": [
+                {"time_ms": 1, "price": 104.0, "size": 40, "order_id": "stop-exit"},
+                {"time_ms": 1, "price": 104.2, "size": 60, "order_id": "stop-exit"},
+            ],
+        }
+        groups = chart._single_exit_groups(trade)
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["kind"], "sl")
+        self.assertAlmostEqual(groups[0]["price"], 104.12)
+        self.assertEqual(chart._single_tp_levels(trade), [95.0, 90.0])
+
+    def test_distinct_tp_order_ids_remain_distinct_layers(self) -> None:
+        trade = {
+            "side": "short",
+            "entry_price": 100.0,
+            "sl_price": 105.0,
+            "tp_price": 90.0,
+            "tp_orders": [
+                {"id": "tp-1", "price": 95.0, "state": "filled"},
+                {"id": "tp-2", "price": 90.0, "state": "filled"},
+            ],
+            "exit_fills": [
+                {"time_ms": 1, "price": 95.0, "size": 40, "order_id": "tp-1"},
+                {"time_ms": 2, "price": 90.0, "size": 60, "order_id": "tp-2"},
+            ],
+        }
+        groups = chart._single_exit_groups(trade)
+        self.assertEqual([group["kind"] for group in groups], ["tp", "tp"])
+        self.assertEqual(chart._single_tp_levels(trade), [95.0, 90.0])
+
+    def test_exit_caption_uses_realized_tp_or_sl_outcome(self) -> None:
+        self.assertEqual(
+            chart._single_exit_caption(
+                {"kind": "tp", "size": 100}, 100, multiple=False, status="closed"
+            ),
+            "TP",
+        )
+        self.assertEqual(
+            chart._single_exit_caption(
+                {"kind": "sl", "size": 40}, 100, multiple=True, status="closed"
+            ),
+            "SL 40%",
+        )
+
     def test_chart_renders_a_square_png_from_one_trade(self) -> None:
         bar_ms = 15 * 60_000
         candles = [

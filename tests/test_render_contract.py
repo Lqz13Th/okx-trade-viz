@@ -8,6 +8,7 @@ import sqlite3
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from okx_trade_viz import render
 
@@ -68,6 +69,24 @@ class RenderContractTests(unittest.TestCase):
         self.assertGreater(plot_end, 200 * bar_ms)
         self.assertEqual(fetch_asof, 200 * bar_ms)
         self.assertGreater(count, 24)
+
+    def test_report_candle_loader_always_refreshes_public_data(self) -> None:
+        with TemporaryDirectory() as directory, patch.object(
+            render, "load_or_fetch_candles", return_value=[]
+        ) as loader:
+            self.assertEqual(
+                render._load_candles(
+                    "BTC-USDT-SWAP",
+                    "15m",
+                    1,
+                    render.BAR_MS["15m"] * 2,
+                    Path(directory) / "candles.json",
+                    relay=None,
+                    include_incomplete=True,
+                ),
+                [],
+            )
+            self.assertTrue(loader.call_args.kwargs["refresh"])
 
     def test_existing_shared_output_directory_is_not_chmodded(self) -> None:
         with TemporaryDirectory() as directory:
