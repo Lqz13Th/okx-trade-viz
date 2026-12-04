@@ -1,8 +1,8 @@
-"""Load complete OKX candles from a local cache or explicitly refresh it.
+"""Load complete OKX candles from a cache or an explicit live refresh.
 
-Rendering is offline by default.  A caller must opt into ``refresh=True`` to
-make requests to OKX; this also makes the provenance of a newly drawn chart
-obvious at the command line.
+The report entry point always calls this loader with ``refresh=True`` so a
+successful report is tied to a current public-candle fetch. Lower-level callers
+may still use the cache-only mode for validation and tests.
 """
 
 from __future__ import annotations
@@ -296,7 +296,7 @@ def load_or_fetch_candles(
         except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
             raise RuntimeError(
                 f"No sufficient validated local candle cache at {cache_path}: {exc}. "
-                "Rerun with --refresh to fetch public OKX candles."
+                "Call this loader with refresh=True to fetch public OKX candles."
             ) from exc
 
     bar_ms = BAR_MS[bar]

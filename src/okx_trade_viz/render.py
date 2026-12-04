@@ -1,8 +1,8 @@
 """Refresh OKX account data and render one dark square chart per recent position.
 
 Selection is by an opening or closing fill in the trailing archive window.
-Public candles are fetched only when a validated local cache is missing.
-Use --offline to render a historical local snapshot without any API calls.
+Every report run refreshes the read-only OKX account archive, current position
+snapshot, server clock, and public candles before rendering.
 No exchange write endpoints are used.
 """
 
@@ -448,32 +448,19 @@ def _load_candles(
     fetch_asof_ms: int,
     cache: Path,
     *,
-    offline: bool,
     relay: str | None,
     include_incomplete: bool = False,
 ) -> list[dict]:
-    try:
-        return load_or_fetch_candles(
-            instrument,
-            bar,
-            count,
-            fetch_asof_ms,
-            cache,
-            include_incomplete=include_incomplete,
-        )
-    except RuntimeError as exc:
-        if offline or "No sufficient validated local candle cache" not in str(exc):
-            raise
-        return load_or_fetch_candles(
-            instrument,
-            bar,
-            count,
-            fetch_asof_ms,
-            cache,
-            refresh=True,
-            relay=relay,
-            include_incomplete=include_incomplete,
-        )
+    return load_or_fetch_candles(
+        instrument,
+        bar,
+        count,
+        fetch_asof_ms,
+        cache,
+        refresh=True,
+        relay=relay,
+        include_incomplete=include_incomplete,
+    )
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -519,11 +506,6 @@ def _parser() -> argparse.ArgumentParser:
         metavar="INST_ID",
         help="Only render this recently traded instrument (repeatable)",
     )
-    parser.add_argument(
-        "--offline",
-        action="store_true",
-        help="Use local account archives and candle caches; results are not current",
-    )
     parser.add_argument("--relay", help="Read-only SSH relay for public OKX candles")
     return parser
 
@@ -544,27 +526,24 @@ def main(argv: list[str] | None = None) -> None:
     fills_db = root / "data" / "archive.sqlite3"
     orders_db = root / "data" / "orders.sqlite3"
     requested_instruments = {inst.upper() for inst in args.instrument or []}
+    env_file = args.env_file.expanduser().resolve()
     raw_path = None
     snapshot = None
     fill_gap_check = None
-    if not args.offline:
-        env_file = args.env_file.expanduser().resolve()
-        for attempt in range(3):
-            raw_path = _refresh_account(root, env_file, args.days, datetime.now(UTC))
-            start_ms, end_ms, first_fill_ms, instruments = _archive_window(fills_db, args.days)
-            snapshot = _live_snapshot(raw_path, end_ms)
-            try:
-                allowed_gap_instruments = requested_instruments or set(instruments)
-                fill_gap_check = _verify_fill_gap(
-                    env_file, end_ms, snapshot, allowed_gap_instruments
-                )
-                break
-            except ValueError:
-                if attempt == 2:
-                    raise
-                time.sleep(0.5)
-    else:
+    for attempt in range(3):
+        raw_path = _refresh_account(root, env_file, args.days, datetime.now(UTC))
         start_ms, end_ms, first_fill_ms, instruments = _archive_window(fills_db, args.days)
+        snapshot = _live_snapshot(raw_path, end_ms)
+        try:
+            allowed_gap_instruments = requested_instruments or set(instruments)
+            fill_gap_check = _verify_fill_gap(
+                env_file, end_ms, snapshot, allowed_instruments=allowed_gap_instruments
+            )
+            break
+        except ValueError:
+            if attempt == 2:
+                raise
+            time.sleep(0.5)
     if verified_raw_order_coverage(orders_db, start_ms, end_ms)["gaps"]:
         raise ValueError("The requested window has gaps in verified account-wide order scans")
     if not instruments:
@@ -572,7 +551,7 @@ def main(argv: list[str] | None = None) -> None:
     unknown_instruments = requested_instruments.difference(instruments)
     if unknown_instruments:
         parser.error("No recent fill activity for: " + ", ".join(sorted(unknown_instruments)))
-    market_asof_ms = _latest_market_time(env_file, end_ms) if snapshot is not None else end_ms
+    market_asof_ms = _latest_market_time(env_file, end_ms)
     prepared = []
     reconciliations = []
     for instrument in instruments:
@@ -580,10 +559,9 @@ def main(argv: list[str] | None = None) -> None:
         if not recent["quality"]["reconstruction_complete"]:
             raise ValueError(f"Incomplete recent trade reconstruction for {instrument}")
         history = load_timeline(orders_db, fills_db, instrument, first_fill_ms, end_ms)
-        if snapshot is not None:
-            reconciliations.append(
-                _reconcile_position_snapshot(instrument, history["trades"], snapshot["positions"])
-            )
+        reconciliations.append(
+            _reconcile_position_snapshot(instrument, history["trades"], snapshot["positions"])
+        )
         _set_total_r(instrument, history["trades"], snapshot)
         trades = [
             trade for trade in history["trades"] if _has_recent_activity(trade, start_ms, end_ms)
@@ -608,10 +586,10 @@ def main(argv: list[str] | None = None) -> None:
             "fills_db_sha256": _sha256(fills_db),
             "orders_db": str(orders_db),
             "orders_db_sha256": _sha256(orders_db),
-            "mode": "live_refreshed" if snapshot is not None else "offline_archive_only",
-            "position_snapshot": snapshot["raw_path"] if snapshot is not None else None,
-            "position_snapshot_sha256": snapshot["raw_sha256"] if snapshot is not None else None,
-            "positions_as_of": snapshot["positions_as_of"] if snapshot is not None else None,
+            "mode": "live_refreshed",
+            "position_snapshot": snapshot["raw_path"],
+            "position_snapshot_sha256": snapshot["raw_sha256"],
+            "positions_as_of": snapshot["positions_as_of"],
             "fill_gap_check": fill_gap_check,
             "position_reconciliation": reconciliations,
         },
@@ -633,9 +611,8 @@ def main(argv: list[str] | None = None) -> None:
                 "evidence after an exit gives R UNAVAILABLE."
             ),
             "candles": (
-                "Live mode includes the current forming OKX candle through market_asof; "
-                "offline mode uses completed candles only. Candle timestamps are placed "
-                "at their close time"
+                "The current forming OKX candle is included through market_asof. Candle "
+                "timestamps are placed at their close time"
             ),
         },
         "trades": [],
@@ -645,11 +622,7 @@ def main(argv: list[str] | None = None) -> None:
         "",
         f"Account window: {_stamp(start_ms)} to {_stamp(end_ms)} (end exclusive).",
         f"Market candles fetched through {_stamp(market_asof_ms)}.",
-        (
-            f"OKX positions verified at {snapshot['positions_as_of']}."
-            if snapshot is not None
-            else "Offline archive only; current positions were not checked."
-        ),
+        (f"OKX positions verified at {snapshot['positions_as_of']}."),
         (
             "One position per image. Paired bands show recorded TP/SL price distances; "
             "their shared opacity fades on partial exits and stops after a full exit. "
@@ -710,7 +683,7 @@ def main(argv: list[str] | None = None) -> None:
                         bar,
                         pre_bars,
                         market_asof_ms,
-                        include_incomplete=not args.offline,
+                        include_incomplete=True,
                     )
                 except ViewLengthError as exc:
                     item["skipped_views"].append(
@@ -736,9 +709,8 @@ def main(argv: list[str] | None = None) -> None:
                     count,
                     fetch_asof,
                     cache,
-                    offline=args.offline,
                     relay=args.relay,
-                    include_incomplete=not args.offline,
+                    include_incomplete=True,
                 )
                 image_path = trade_dir / f"{view_slug}.png"
                 chart.render_chart(

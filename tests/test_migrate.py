@@ -72,7 +72,7 @@ def _fixture(base: Path) -> tuple[Path, Path, Path, Path]:
 
 
 class MigrationTests(unittest.TestCase):
-    def test_cli_import_from_runs_before_offline_render_without_network(self) -> None:
+    def test_cli_import_from_runs_before_live_refresh(self) -> None:
         class AfterImport(Exception):
             pass
 
@@ -82,7 +82,7 @@ class MigrationTests(unittest.TestCase):
             destination = base / "new"
             output = StringIO()
             with (
-                patch.object(render, "_refresh_account", side_effect=AssertionError("network")),
+                patch.object(render, "_refresh_account", side_effect=AfterImport),
                 patch.object(render, "_archive_window", side_effect=AfterImport),
                 redirect_stdout(output),
                 self.assertRaises(AfterImport),
@@ -91,7 +91,6 @@ class MigrationTests(unittest.TestCase):
                     [
                         "--import-from",
                         str(source),
-                        "--offline",
                         "--data-dir",
                         str(destination),
                         "--days",

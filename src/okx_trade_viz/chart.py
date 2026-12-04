@@ -86,9 +86,7 @@ def _single_tp_levels(trade: dict) -> list[float]:
     entry = float(trade["entry_price"])
     side = 1 if trade["side"] == "long" else -1
     favorable_exits = {
-        float(group["price"])
-        for group in _single_exit_groups(trade)
-        if (float(group["price"]) - entry) * side > 0
+        float(group["price"]) for group in _single_exit_groups(trade) if group["kind"] == "tp"
     }
     if favorable_exits:
         levels = favorable_exits | {
@@ -156,7 +154,7 @@ def _single_tp_caption(trade: dict, tp: float, index: int, total: int) -> str:
     filled = sum(
         float(group["size"])
         for group in _single_exit_groups(trade)
-        if math.isclose(float(group["price"]), tp) and (float(group["price"]) - entry) * side > 0
+        if group["kind"] == "tp" and math.isclose(float(group["price"]), tp)
     )
     if initial is not None and filled > 0:
         share = min(100, round(100 * filled / initial))
@@ -190,17 +188,71 @@ def _single_tp_caption(trade: dict, tp: float, index: int, total: int) -> str:
 
 
 def _single_exit_groups(trade: dict) -> list[dict]:
-    groups: dict[tuple[str, float], dict] = {}
+    """Group fills by the user's exit intent before classifying TP or SL.
+
+    A stop-triggered exit can contain many exchange fills and prices, but it is
+    one logical exit. Distinct TP order IDs remain distinct layers. Unlinked
+    fills fall back to one group per order ID and are classified by PnL
+    direction.
+    """
+    stop_order_ids = {
+        str(order["trigger_order_id"])
+        for order in trade.get("sl_orders") or []
+        if order.get("trigger_order_id")
+    }
+    tp_order_ids = {
+        str(value)
+        for order in trade.get("tp_orders") or []
+        for value in (order.get("id"), order.get("trigger_order_id"))
+        if value
+    }
+    groups: dict[tuple[str, str], dict] = {}
     for fill in trade.get("exit_fills") or []:
         price = float(fill["price"])
         order_id = str(fill.get("order_id") or f"at:{fill['time_ms']}")
+        if order_id in stop_order_ids:
+            intent, group_id = "stop", "stop"
+        elif order_id in tp_order_ids:
+            intent, group_id = "tp", order_id
+        else:
+            intent, group_id = "unlinked", order_id
         group = groups.setdefault(
-            (order_id, price),
-            {"time_ms": 0, "price": price, "size": 0.0},
+            (intent, group_id),
+            {
+                "time_ms": 0,
+                "price": 0.0,
+                "size": 0.0,
+                "notional": 0.0,
+                "order_id": group_id,
+                "intent": intent,
+            },
         )
+        size = float(fill.get("size") or 0)
         group["time_ms"] = max(group["time_ms"], int(fill["time_ms"]))
-        group["size"] += float(fill.get("size") or 0)
-    return sorted(groups.values(), key=lambda item: (item["time_ms"], item["price"]))
+        group["size"] += size
+        group["notional"] += price * size
+    entry = float(trade["entry_price"])
+    side = 1 if trade["side"] == "long" else -1
+    result = []
+    for group in groups.values():
+        if group["size"] > 0:
+            group["price"] = group["notional"] / group["size"]
+        group["kind"] = "tp" if (group["price"] - entry) * side > 0 else "sl"
+        del group["notional"]
+        del group["intent"]
+        result.append(group)
+    return sorted(result, key=lambda item: (item["time_ms"], item["price"]))
+
+
+def _single_exit_caption(
+    group: dict, initial_size: float | None, *, multiple: bool, status: str
+) -> str:
+    """Name one logical exit by realized outcome, with partial size when useful."""
+    label = str(group.get("kind") or "exit").upper()
+    if initial_size and (multiple or status != "closed"):
+        percent = min(100, round(100 * float(group["size"]) / initial_size))
+        return f"{label} {percent}%"
+    return label
 
 
 def _render_single_trade_chart(
@@ -436,11 +488,11 @@ def _render_single_trade_chart(
     initial_size = _initial_size(trade)
     for group in exit_groups:
         exit_x, exit_y = x(group["time_ms"]), y(group["price"])
-        percent = round(100 * group["size"] / initial_size) if initial_size else None
-        exit_caption = (
-            f"EXIT {percent}%"
-            if percent is not None and (len(exit_groups) > 1 or trade.get("status") != "closed")
-            else "EXIT"
+        exit_caption = _single_exit_caption(
+            group,
+            initial_size,
+            multiple=len(exit_groups) > 1,
+            status=str(trade.get("status") or ""),
         )
         captions.append(
             (
