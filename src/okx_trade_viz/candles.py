@@ -1,25 +1,16 @@
-"""Load complete OKX candles from a cache or an explicit live refresh.
-
-The report entry point always calls this loader with ``refresh=True`` so a
-successful report is tied to a current public-candle fetch. Lower-level callers
-may still use the cache-only mode for validation and tests.
-"""
+"""Fetch contiguous public OKX candles for the current report."""
 
 from __future__ import annotations
 
 import json
 import math
-import os
 import re
 import shlex
 import subprocess
-import tempfile
 import threading
 import time
 import urllib.parse
 import urllib.request
-from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 MARKET_ENDPOINT = "https://openapi.okx.com/api/v5/market/history-candles"
@@ -173,108 +164,16 @@ def _validate_window(
     return [by_ts[ts] for ts in needed]
 
 
-def _load_cache(
-    cache_path: Path,
-    inst_id: str,
-    bar: str,
-    asof_ms: int,
-    *,
-    include_incomplete: bool = False,
-) -> list[dict[str, Any]]:
-    payload = json.loads(cache_path.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict):
-        raise TypeError("Cache root is not an object")
-    if payload.get("inst_id") != inst_id or payload.get("bar") != bar:
-        raise ValueError("Cache instrument/bar does not match the request")
-    if payload.get("source") != MARKET_ENDPOINT:
-        raise ValueError("Cache source or completion metadata is invalid")
-    if payload.get("include_incomplete", False) is not include_incomplete:
-        raise ValueError("Cache completion mode does not match the request")
-    if not isinstance(payload.get("fetched_at_utc"), str):
-        raise TypeError("Cache is missing fetched_at_utc")
-    raw_candles = payload.get("candles")
-    if not isinstance(raw_candles, list):
-        raise TypeError("Cache candles is not a list")
-    normalized: list[dict[str, Any]] = []
-    for raw in raw_candles:
-        if not isinstance(raw, dict):
-            raise TypeError("Cache contains a non-object candle")
-        ts = int(raw["ts"])
-        candle = {
-            "ts": ts,
-            "open": float(raw["open"]),
-            "high": float(raw["high"]),
-            "low": float(raw["low"]),
-            "close": float(raw["close"]),
-            "volume": float(raw["volume"]),
-        }
-        if not include_incomplete and ts + BAR_MS[bar] > asof_ms:
-            # A cache can cover later dates; these rows are not part of this
-            # historical setup and cannot influence its displayed context.
-            continue
-        if not all(math.isfinite(float(value)) for value in candle.values()):
-            raise ValueError(f"Non-finite cached candle at {ts}")
-        if candle["low"] > min(candle["open"], candle["close"]) or candle["high"] < max(
-            candle["open"], candle["close"]
-        ):
-            raise ValueError(f"Invalid cached candle at {ts}")
-        normalized.append(candle)
-    return normalized
-
-
-def _write_cache(
-    cache_path: Path,
-    inst_id: str,
-    bar: str,
-    candles: list[dict[str, Any]],
-    *,
-    include_incomplete: bool = False,
-) -> None:
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "inst_id": inst_id,
-        "bar": bar,
-        "source": MARKET_ENDPOINT,
-        "fetched_at_utc": datetime.now(UTC).isoformat(timespec="seconds"),
-        "complete_only": not include_incomplete,
-        "include_incomplete": include_incomplete,
-        "candles": candles,
-    }
-    # A failed refresh must not leave a half-written cache behind.
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=cache_path.parent,
-        prefix=f".{cache_path.name}.",
-        delete=False,
-    ) as temp:
-        temp_path = Path(temp.name)
-        json.dump(payload, temp, ensure_ascii=False, separators=(",", ":"))
-        temp.write("\n")
-    try:
-        os.replace(temp_path, cache_path)
-    finally:
-        temp_path.unlink(missing_ok=True)
-
-
-def load_or_fetch_candles(
+def fetch_candles(
     inst_id: str,
     bar: str,
     count: int,
     asof_ms: int,
-    cache_path: Path,
     *,
-    refresh: bool = False,
     relay: str | None = None,
     include_incomplete: bool = False,
 ) -> list[dict]:
-    """Return ``count`` consecutive completed candles ending before ``asof_ms``.
-
-    When ``refresh`` is false, this function never contacts the network. The
-    cache must cover the exact requested window; otherwise the error directs
-    the caller to rerun with ``--refresh``. A refresh fetches only public OKX
-    market data, replaces the cache atomically, and returns the same shape.
-    """
+    """Fetch the requested contiguous window ending at the chosen OKX bar."""
     if bar not in BAR_MS:
         raise ValueError(f"Unsupported bar {bar!r}; choose one of {', '.join(BAR_MS)}")
     if not inst_id or not isinstance(inst_id, str):
@@ -283,21 +182,6 @@ def load_or_fetch_candles(
         raise ValueError("count must be a positive integer")
     if not isinstance(asof_ms, int) or isinstance(asof_ms, bool) or asof_ms < BAR_MS[bar]:
         raise ValueError("asof_ms must be a millisecond timestamp after one full bar")
-    cache_path = Path(cache_path)
-
-    if not refresh:
-        try:
-            cached = _load_cache(
-                cache_path, inst_id, bar, asof_ms, include_incomplete=include_incomplete
-            )
-            return _validate_window(
-                cached, bar, count, asof_ms, include_incomplete=include_incomplete
-            )
-        except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
-            raise RuntimeError(
-                f"No sufficient validated local candle cache at {cache_path}: {exc}. "
-                "Call this loader with refresh=True to fetch public OKX candles."
-            ) from exc
 
     bar_ms = BAR_MS[bar]
     cursor = bar_floor(bar, asof_ms) + (bar_ms if include_incomplete else 0)
@@ -332,16 +216,8 @@ def load_or_fetch_candles(
         except ValueError:
             cursor = oldest
             continue
-        _write_cache(
-            cache_path,
-            inst_id,
-            bar,
-            sorted(candles.values(), key=lambda row: row["ts"]),
-            include_incomplete=include_incomplete,
-        )
         return selected
 
-    # Do not write an incomplete or gapped series as a supposedly usable cache.
     try:
         _validate_window(
             list(candles.values()),

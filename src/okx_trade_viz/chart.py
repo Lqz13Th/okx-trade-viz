@@ -44,11 +44,11 @@ def _single_trade_metric(trade: dict) -> str:
     value = trade.get("total_r")
     if value is None and trade.get("status") == "closed":
         value = trade.get("net_r")
-    return f"{float(value):+.3f}R" if value is not None else "R UNAVAILABLE"
+    return f"{float(value):+.3f}R" if value is not None else ""
 
 
 def _partial_exit_percent(trade: dict) -> int | None:
-    if trade.get("status") != "partially_closed_in_archive":
+    if trade.get("status") != "partially_closed":
         return None
     initial = _initial_size(trade)
     remaining = trade.get("remaining_size")
@@ -192,8 +192,8 @@ def _single_exit_groups(trade: dict) -> list[dict]:
 
     A stop-triggered exit can contain many exchange fills and prices, but it is
     one logical exit. Distinct TP order IDs remain distinct layers. Unlinked
-    fills fall back to one group per order ID and are classified by PnL
-    direction.
+    unlinked fills fall back to one group per order ID and are classified by
+    realized PnL direction.
     """
     stop_order_ids = {
         str(order["trigger_order_id"])

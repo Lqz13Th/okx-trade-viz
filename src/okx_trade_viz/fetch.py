@@ -1,17 +1,13 @@
 from __future__ import annotations
 
-import hashlib
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
-from zoneinfo import ZoneInfo
 
 from .client import OKXAPIError, ReadOnlyOKXClient
 
 
-STANDARD_INST_TYPES = ("SPOT", "MARGIN", "SWAP", "FUTURES", "OPTION", "EVENTS")
-FILL_HISTORY_INST_TYPES = ("SPOT", "MARGIN", "SWAP", "FUTURES", "OPTION")
 RECENT_FILLS_AGE = timedelta(days=3)
 RECENT_BILLS_AGE = timedelta(days=7)
 RECENT_ORDERS_AGE = timedelta(days=7)
@@ -41,21 +37,6 @@ class TimeWindow:
     @property
     def end_ms(self) -> int:
         return int(self.end.timestamp() * 1000)
-
-    @classmethod
-    def since_yesterday(cls, timezone_name: str, now: datetime | None = None) -> "TimeWindow":
-        zone = ZoneInfo(timezone_name)
-        local_now = now.astimezone(zone) if now else datetime.now(zone)
-        yesterday = local_now.date() - timedelta(days=1)
-        start = datetime.combine(yesterday, datetime.min.time(), tzinfo=zone)
-        return cls(start=start, end=local_now, timezone=timezone_name)
-
-
-def parse_datetime(value: str, timezone_name: str) -> datetime:
-    parsed = datetime.fromisoformat(value)
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=ZoneInfo(timezone_name))
-    return parsed
 
 
 def _stable_id(row: Mapping[str, Any], cursor_field: str) -> str:
@@ -343,33 +324,6 @@ def fetch_algo_order_history(
     return exact, quality
 
 
-def fetch_algo_order_detail(
-    client: ReadOnlyOKXClient,
-    *,
-    algo_id: str | None = None,
-    algo_client_order_id: str | None = None,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Fetch one algo order by exactly one server or client-side identifier."""
-    normalized_algo_id = (algo_id or "").strip()
-    normalized_client_id = (algo_client_order_id or "").strip()
-    if bool(normalized_algo_id) == bool(normalized_client_id):
-        raise ValueError("必须且只能提供 algo_id 或 algo_client_order_id 其中一个")
-    if normalized_algo_id:
-        selector = "algoId"
-        value = normalized_algo_id
-    else:
-        selector = "algoClOrdId"
-        value = normalized_client_id
-    rows = client.get("/api/v5/trade/order-algo", {selector: value})
-    return rows, {
-        "selector": selector,
-        "requested_id": value,
-        "rows": len(rows),
-        "found": bool(rows),
-        "complete": True,
-    }
-
-
 def _recent_fills(
     client: ReadOnlyOKXClient,
     *,
@@ -390,7 +344,7 @@ def _recent_fills(
 def _historical_fills(
     client: ReadOnlyOKXClient,
     *,
-    inst_types: tuple[str, ...] = FILL_HISTORY_INST_TYPES,
+    inst_types: tuple[str, ...] = ("SWAP",),
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     by_inst_type: dict[str, dict[str, Any]] = {}
@@ -422,7 +376,7 @@ def fetch_fills(
     window: TimeWindow,
     *,
     server_now: datetime | None = None,
-    inst_types: tuple[str, ...] = FILL_HISTORY_INST_TYPES,
+    inst_types: tuple[str, ...] = ("SWAP",),
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     as_of = server_now or datetime.now(timezone.utc)
     recent_cutoff_ms = int((as_of - RECENT_FILLS_AGE).timestamp() * 1000)
@@ -556,16 +510,10 @@ def fetch_bills(
 def fetch_orders(
     client: ReadOnlyOKXClient,
     window: TimeWindow,
-    observed_inst_types: set[str],
     *,
     server_now: datetime | None = None,
-    inst_types: tuple[str, ...] | None = None,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    inst_types = list(inst_types or STANDARD_INST_TYPES)
-    for value in sorted(observed_inst_types):
-        if value and value not in inst_types:
-            inst_types.append(value)
-
+    inst_type: str,
+) -> list[dict[str, Any]]:
     as_of = server_now or datetime.now(timezone.utc)
     recent_cutoff_ms = int((as_of - RECENT_ORDERS_AGE).timestamp() * 1000)
     endpoint_windows: list[tuple[str, int, int, float]] = []
@@ -588,57 +536,37 @@ def fetch_orders(
             )
         )
 
-    all_orders: list[tuple[str, dict[str, Any]]] = []
-    quality: dict[str, Any] = {
-        "by_endpoint": {},
-        "errors": [],
-        "zero_fill_cancellations_complete": False,
-        "cancellation_retention_note": (
-            "The last-7-days endpoint explicitly retains canceled unfilled orders for only "
-            "about two hours; scheduled pending-order snapshots are still required"
-        ),
-    }
+    orders: dict[tuple[str, str], dict[str, Any]] = {}
     for path, start_ms, end_ms, interval_seconds in endpoint_windows:
-        endpoint_quality: dict[str, Any] = {}
-        for inst_type in inst_types:
-            try:
-                rows, page_quality = paginate_backwards(
-                    client,
-                    path,
-                    {
-                        "instType": inst_type,
-                        "begin": start_ms,
-                        "end": end_ms - 1,
-                        "limit": 100,
-                    },
-                    cursor_field="ordId",
-                    interval_seconds=interval_seconds,
-                )
-            except OKXAPIError as exc:
-                quality["errors"].append(
-                    {"endpoint": path, "instType": inst_type, "code": exc.code}
-                )
-                continue
-            all_orders.extend((path, row) for row in rows)
-            endpoint_quality[inst_type] = page_quality
-        quality["by_endpoint"][path] = endpoint_quality
+        rows, quality = paginate_backwards(
+            client,
+            path,
+            {
+                "instType": inst_type,
+                "begin": start_ms,
+                "end": end_ms - 1,
+                "limit": 100,
+            },
+            cursor_field="ordId",
+            interval_seconds=interval_seconds,
+        )
+        if not quality["complete"]:
+            raise ValueError(f"Incomplete OKX order scan: {path}")
+        for row in rows:
+            orders[(str(row["instId"]), str(row["ordId"]))] = row
 
-    deduped: dict[tuple[str, str], dict[str, Any]] = {}
-    for _, order in all_orders:
-        key = (str(order.get("instId", "")), str(order.get("ordId", "")))
-        deduped[key] = order
-    result = sorted(
-        deduped.values(),
-        key=lambda row: (int(row.get("cTime", 0) or 0), str(row.get("ordId", ""))),
+    rows, quality = paginate_backwards(
+        client,
+        "/api/v5/trade/orders-pending",
+        {"instType": inst_type, "limit": 100},
+        cursor_field="ordId",
+        interval_seconds=0.06,
     )
-    quality["rows_after_dedup"] = len(result)
-    quality["api_complete"] = not quality["errors"]
-    quality["complete"] = quality["api_complete"] and all(
-        page.get("complete") is True
-        for endpoint in quality["by_endpoint"].values()
-        for page in endpoint.values()
-    )
-    return result, quality
+    if not quality["complete"]:
+        raise ValueError("Incomplete OKX pending order scan")
+    for row in rows:
+        orders.setdefault((str(row["instId"]), str(row["ordId"])), row)
+    return list(orders.values())
 
 
 def fill_missing_order_details(
@@ -702,110 +630,46 @@ def fetch_instruments(
     return instruments, errors
 
 
-def collect_account_data(
-    client: ReadOnlyOKXClient,
-    window: TimeWindow,
-    *,
-    inst_types: tuple[str, ...] = FILL_HISTORY_INST_TYPES,
-) -> dict[str, Any]:
+def collect_account_data(client: ReadOnlyOKXClient) -> dict[str, Any]:
+    """Collect a fresh account snapshot and its available trade history in memory."""
     clock_offset_ms = client.sync_clock()
     server_now = datetime.now(timezone.utc) + timedelta(milliseconds=clock_offset_ms)
-    if window.end > server_now + timedelta(minutes=5):
-        raise ValueError("分析结束时间不能晚于 OKX 服务器当前时间")
-    if window.start < server_now - MAX_ROLLING_HISTORY_AGE:
-        raise ValueError(
-            "OKX 滚动成交/账单接口最多只承诺最近 3 个月；当前安全实现按 90 天上限拒绝更早窗口"
-        )
+    # Fetch the usable rolling window for positions opened before the report period.
+    window = TimeWindow(server_now - MAX_ROLLING_HISTORY_AGE + timedelta(days=1), server_now, "UTC")
     config_rows = client.get("/api/v5/account/config")
     config = config_rows[0] if config_rows else {}
     permission_set = {part.strip().lower() for part in str(config.get("perm", "")).split(",")}
     if "withdraw" in permission_set:
-        raise ValueError("拒绝使用带 Withdraw 权限的 API key；请立即撤销并重建只读 key")
-    config_summary = {
-        "perm": config.get("perm", ""),
-        "acctLv": config.get("acctLv", ""),
-        "posMode": config.get("posMode", ""),
-        "ip_whitelist_bound": bool(config.get("ip")),
-    }
-    identity_parts = [
-        str(config.get(field) or "").strip() for field in ("mainUid", "uid", "subAcct")
-    ]
-    stable_identity = "|".join(part for part in identity_parts if part)
-    if not stable_identity:
-        stable_identity = f"api-key:{client.settings.api_key}"
-    account_fingerprint = hashlib.sha256(stable_identity.encode("utf-8")).hexdigest()
+        raise ValueError("The OKX API key must have withdrawals disabled")
 
-    fills, fills_quality = fetch_fills(client, window, server_now=server_now, inst_types=inst_types)
-    bills, bills_quality = fetch_bills(
-        client,
-        window,
-        server_now=server_now,
-        inst_type=inst_types[0] if len(inst_types) == 1 else None,
-    )
-    observed_types = {str(row.get("instType", "")) for row in fills}
-    orders, orders_quality = fetch_orders(
-        client,
-        window,
-        tuple(sorted(observed_types)) if len(inst_types) != 1 else inst_types,
-        server_now=server_now,
-    )
-    algo_orders, algo_orders_quality = fetch_algo_order_history(
-        client,
-        window,
-        server_now=server_now,
-    )
-    fill_order_details, order_detail_quality = fill_missing_order_details(client, fills, orders)
-    instruments, instrument_errors = fetch_instruments(client, fills)
+    fills, fills_quality = fetch_fills(client, window, server_now=server_now)
+    if not fills_quality["complete_for_window"]:
+        raise ValueError("Incomplete OKX fill history")
+    bills, bills_quality = fetch_bills(client, window, server_now=server_now, inst_type="SWAP")
+    if not bills_quality["complete_for_window"]:
+        raise ValueError("Incomplete OKX bill history")
 
-    positions_requested_at = datetime.now(timezone.utc).isoformat()
-    positions = client.get("/api/v5/account/positions")
-    positions_as_of = datetime.now(timezone.utc).isoformat()
+    orders = fetch_orders(client, window, inst_type="SWAP", server_now=server_now)
+    algo_history, algo_quality = fetch_algo_order_history(
+        client, window, inst_type="SWAP", server_now=server_now
+    )
+    algo_pending, pending_quality = fetch_pending_algo_orders(client, inst_type="SWAP")
+    if not algo_quality["complete_for_window"] or not pending_quality["complete"]:
+        raise ValueError("Incomplete OKX algo order scan")
+    algo_orders = {str(row["algoId"]): row for row in algo_pending}
+    algo_orders.update({str(row["algoId"]): row for row in algo_history})
+    order_details, _ = fill_missing_order_details(client, fills, orders)
+    instruments, _ = fetch_instruments(client, fills)
 
+    positions = client.get("/api/v5/account/positions", {"instType": "SWAP"})
+    positions_as_of = datetime.now(timezone.utc) + timedelta(milliseconds=clock_offset_ms)
     return {
-        "metadata": {
-            "window_start": window.start.isoformat(),
-            "window_end": window.end.isoformat(),
-            "timezone": window.timezone,
-            "start_ms": window.start_ms,
-            "end_ms": window.end_ms,
-            "collected_at": datetime.now(window.start.tzinfo).isoformat(),
-            "environment": "DEMO" if client.settings.demo else "LIVE",
-            "source_kind": "okx_api",
-            "account_fingerprint": account_fingerprint,
-            "clock_offset_ms": clock_offset_ms,
-        },
-        "account_config": config_summary,
+        "window": window,
         "fills": fills,
         "bills": bills,
-        "orders": orders,
-        "algo_orders": algo_orders,
-        "fill_order_details": fill_order_details,
+        "orders": orders + order_details,
+        "algo_orders": list(algo_orders.values()),
         "positions": positions,
+        "positions_as_of_ms": int(positions_as_of.timestamp() * 1000),
         "instruments": instruments,
-        "snapshot_times": {
-            "positions_requested_at": positions_requested_at,
-            "positions_as_of": positions_as_of,
-            "note": "current position snapshot; not a historical window-end value",
-        },
-        "quality": {
-            "critical_sources_complete": bool(
-                fills_quality.get("complete_for_window")
-                and bills_quality.get("complete_for_window")
-            ),
-            "order_metadata_complete": bool(
-                orders_quality.get("api_complete") and order_detail_quality.get("complete")
-            ),
-            "algo_order_metadata_complete": bool(algo_orders_quality.get("complete_for_window")),
-            "bracket_metadata_complete": bool(
-                orders_quality.get("api_complete")
-                and order_detail_quality.get("complete")
-                and algo_orders_quality.get("complete_for_window")
-            ),
-            "fills": fills_quality,
-            "bills": bills_quality,
-            "orders": orders_quality,
-            "algo_orders": algo_orders_quality,
-            "order_details": order_detail_quality,
-            "instrument_errors": instrument_errors,
-        },
     }

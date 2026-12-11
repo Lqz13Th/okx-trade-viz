@@ -2,50 +2,16 @@
 
 from __future__ import annotations
 
+import os
 import stat
-import json
-import sqlite3
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
 
 from okx_trade_viz import render
 
 
 class RenderContractTests(unittest.TestCase):
-    def test_archive_window_keeps_perps_and_ignores_spot_mm_fills(self) -> None:
-        with TemporaryDirectory() as directory:
-            fills_db = Path(directory) / "archive.sqlite3"
-            db = sqlite3.connect(fills_db)
-            db.executescript(
-                """
-                CREATE TABLE coverage (entity TEXT, start_ms INTEGER, end_ms INTEGER);
-                CREATE TABLE fills (
-                    active INTEGER, timestamp_ms INTEGER, payload_json TEXT
-                );
-                """
-            )
-            end_ms = 8 * render.DAY_MS
-            db.execute("INSERT INTO coverage VALUES ('fills', 0, ?)", (end_ms,))
-            db.executemany(
-                "INSERT INTO fills VALUES (1, ?, ?)",
-                [
-                    (
-                        end_ms - 1,
-                        json.dumps({"instId": "USDC-USDT", "instType": "SPOT"}),
-                    ),
-                    (
-                        end_ms - 2,
-                        json.dumps({"instId": "BTC-USDT-SWAP", "instType": "SWAP"}),
-                    ),
-                ],
-            )
-            db.commit()
-            db.close()
-            _, _, _, instruments = render._archive_window(fills_db, 1)
-            self.assertEqual(instruments, ["BTC-USDT-SWAP"])
-
     def test_default_structure_has_eight_pre_entry_views(self) -> None:
         self.assertEqual(
             render.STRUCTURE_VIEWS,
@@ -70,26 +36,14 @@ class RenderContractTests(unittest.TestCase):
         self.assertEqual(fetch_asof, 200 * bar_ms)
         self.assertGreater(count, 24)
 
-    def test_report_candle_loader_always_refreshes_public_data(self) -> None:
-        with (
-            TemporaryDirectory() as directory,
-            patch.object(render, "load_or_fetch_candles", return_value=[]) as loader,
-        ):
-            self.assertEqual(
-                render._load_candles(
-                    "BTC-USDT-SWAP",
-                    "15m",
-                    1,
-                    render.BAR_MS["15m"] * 2,
-                    Path(directory) / "candles.json",
-                    relay=None,
-                    include_incomplete=True,
-                ),
-                [],
-            )
-            self.assertTrue(loader.call_args.kwargs["refresh"])
+    def test_latest_selects_one_trade_by_last_fill(self) -> None:
+        first = {"entry_fills": [{"time_ms": 10}], "exit_fills": []}
+        second = {"entry_fills": [{"time_ms": 20}], "exit_fills": [{"time_ms": 30}]}
+        self.assertGreater(render._last_fill_ms(second), render._last_fill_ms(first))
 
     def test_existing_shared_output_directory_is_not_chmodded(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX directory permission bits are not enforced on Windows")
         with TemporaryDirectory() as directory:
             output = Path(directory) / "shared"
             output.mkdir(mode=0o755)
