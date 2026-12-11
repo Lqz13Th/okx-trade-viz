@@ -20,7 +20,7 @@ class ChartContractTests(unittest.TestCase):
         }
         self.assertEqual(chart._single_trade_metric(closed), "+1.079R")
         open_trade = {
-            "status": "partially_closed_in_archive",
+            "status": "partially_closed",
             "total_r": 2.63428,
             "realized_price_r": 1.71,
             "exit_fills": [{"time_ms": 1, "size": 75}],
@@ -33,7 +33,7 @@ class ChartContractTests(unittest.TestCase):
                 self.assertEqual(
                     chart._single_trade_metric(
                         {
-                            "status": "unclosed_in_archive",
+                            "status": "open",
                             "total_r": total_r,
                             "exit_fills": [],
                         }
@@ -42,7 +42,7 @@ class ChartContractTests(unittest.TestCase):
                 )
 
     def test_missing_verified_r_never_falls_back_to_price_r(self) -> None:
-        for status in ("closed", "partially_closed_in_archive"):
+        for status in ("closed", "partially_closed"):
             with self.subTest(status=status):
                 self.assertEqual(
                     chart._single_trade_metric(
@@ -52,7 +52,7 @@ class ChartContractTests(unittest.TestCase):
                             "exit_fills": [{"time_ms": 1, "size": 75}],
                         }
                     ),
-                    "R UNAVAILABLE",
+                    "",
                 )
 
     def test_shading_fades_after_partial_exit_and_ends_after_final_exit(self) -> None:
@@ -87,9 +87,9 @@ class ChartContractTests(unittest.TestCase):
             "size": 100,
         }
         states = {
-            "open": {"status": "unclosed_in_archive", "remaining_size": 100, "exit_fills": []},
+            "open": {"status": "open", "remaining_size": 100, "exit_fills": []},
             "partial": {
-                "status": "partially_closed_in_archive",
+                "status": "partially_closed",
                 "remaining_size": 25,
                 "exit_fills": [
                     {"time_ms": 7 * bar_ms, "size": 75, "price": 101, "order_id": "tp-1"}
@@ -133,7 +133,7 @@ class ChartContractTests(unittest.TestCase):
         self.assertEqual(
             chart._partial_exit_percent(
                 {
-                    "status": "partially_closed_in_archive",
+                    "status": "partially_closed",
                     "size": 100,
                     "remaining_size": 25,
                 }

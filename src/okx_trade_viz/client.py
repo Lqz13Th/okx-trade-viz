@@ -23,7 +23,6 @@ PRIVATE_GET_PATHS = frozenset(
         "/api/v5/trade/fills",
         "/api/v5/trade/fills-history",
         "/api/v5/trade/order",
-        "/api/v5/trade/order-algo",
         "/api/v5/trade/orders-algo-history",
         "/api/v5/trade/orders-algo-pending",
         "/api/v5/trade/orders-history",
@@ -33,7 +32,6 @@ PRIVATE_GET_PATHS = frozenset(
 )
 PUBLIC_GET_PATHS = frozenset(
     {
-        "/api/v5/market/history-candles",
         "/api/v5/public/instruments",
         "/api/v5/public/time",
     }

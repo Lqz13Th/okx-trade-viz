@@ -1,38 +1,27 @@
-"""Refresh OKX account data and render one dark square chart per recent position.
-
-Selection is by an opening or closing fill in the trailing archive window.
-Every report run refreshes the read-only OKX account archive, current position
-snapshot, server clock, and public candles before rendering.
-No exchange write endpoints are used.
-"""
+"""Render new trade reports from live OKX data."""
 
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import sqlite3
+import os
 import stat
 import time
-from contextlib import closing
 from decimal import Decimal, InvalidOperation
 from datetime import UTC, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import chart, sync
-from .candles import BAR_MS, bar_floor, load_or_fetch_candles
-from .fetch import TimeWindow, fetch_fills
-from .migrate import migrate_data
+from . import chart
+from .candles import BAR_MS, bar_floor, fetch_candles
+from .client import ReadOnlyOKXClient
+from .config import Settings
+from .fetch import TimeWindow, collect_account_data, fetch_fills
 from .storage import private_directory, write_private_text
-from .trades import (
-    _coverage_gaps,
-    load_timeline,
-    verified_raw_order_coverage,
-)
+from .trades import reconstruct_trades
 
 
-DEFAULT_DATA_DIR = Path.home() / ".local" / "share" / "okx-trade-viz"
+DEFAULT_REPORT_DIR = Path.home() / ".local" / "share" / "okx-trade-viz" / "reports" / "trade_rr"
 DEFAULT_ENV_FILE = Path.home() / ".config" / "okx-trade-viz" / ".env"
 TZ = ZoneInfo("Asia/Shanghai")
 DAY_MS = 86_400_000
@@ -63,81 +52,20 @@ class ViewLengthError(ValueError):
     """The requested bar would need too many complete candles to show through now."""
 
 
-def _refresh_account(root: Path, env_file: Path, days: int, now: datetime) -> Path:
-    return sync.refresh_account(root, env_file, days, now)
-
-
-def _live_snapshot(raw_path: Path, archive_end_ms: int) -> dict:
-    """Load only the just-fetched position snapshot, never an older raw file."""
-    raw = json.loads(raw_path.read_text(encoding="utf-8"))
-    if raw.get("metadata", {}).get("source_kind") != "okx_api":
-        raise ValueError("Position snapshot is not from the OKX API")
-    positions = raw.get("positions")
-    if not isinstance(positions, list):
-        raise ValueError("The refreshed account snapshot has no positions list")
-    asof = raw.get("snapshot_times", {}).get("positions_as_of")
-    if not isinstance(asof, str):
-        raise ValueError("The refreshed positions have no as-of timestamp")
-    instant = datetime.fromisoformat(asof)
-    if instant.tzinfo is None or instant.utcoffset() is None:
-        raise ValueError("The positions as-of timestamp has no UTC offset")
-    asof_ms = round(instant.timestamp() * 1000)
-    age_ms = round(datetime.now(UTC).timestamp() * 1000) - asof_ms
-    if age_ms < -60_000 or age_ms > MAX_SNAPSHOT_AGE_MS:
-        raise ValueError("The refreshed position snapshot is too old to label current")
-    if asof_ms < archive_end_ms or asof_ms - archive_end_ms > MAX_SNAPSHOT_AGE_MS:
-        raise ValueError("Fill archive and position snapshot have incompatible as-of times")
-    return {
-        "positions": positions,
-        "positions_as_of": asof,
-        "positions_as_of_ms": asof_ms,
-        "raw_path": str(raw_path),
-        "raw_sha256": _sha256(raw_path),
-    }
-
-
-def _verify_fill_gap(
-    env_file: Path,
-    archive_end_ms: int,
-    snapshot: dict,
-    allowed_instruments: set[str] | None = None,
-) -> dict:
-    """Prove no trade changed the account between fill and position snapshots."""
-    asof_ms = int(snapshot["positions_as_of_ms"])
-    if asof_ms < archive_end_ms:
-        raise ValueError("Position snapshot predates the fill archive")
-    window = TimeWindow(
-        start=datetime.fromtimestamp(archive_end_ms / 1000, UTC),
-        end=datetime.fromtimestamp((asof_ms + 1) / 1000, UTC),
-        timezone="UTC",
+def _verify_fill_gap(client: ReadOnlyOKXClient, account: dict) -> int:
+    """Check for fills between the history cutoff and the positions snapshot."""
+    end = account["window"].end
+    end_ms = account["window"].end_ms
+    asof_ms = account["positions_as_of_ms"]
+    if not end_ms <= asof_ms <= end_ms + MAX_SNAPSHOT_AGE_MS:
+        raise ValueError("Incompatible live history and position snapshot times")
+    fills, quality = fetch_fills(
+        client,
+        TimeWindow(end, datetime.fromtimestamp((asof_ms + 1) / 1000, UTC), "UTC"),
     )
-    fills, quality = fetch_fills(sync.client_from_env(env_file), window)
-    if not quality.get("complete_for_window"):
-        raise ValueError("Could not verify fills between archive and position snapshots")
-    observed_fill_count = len(fills)
-    if allowed_instruments is not None:
-        fills = [
-            fill
-            for fill in fills
-            if str(fill.get("instId", "")) in allowed_instruments
-            and (
-                str(fill.get("instType", "")).upper() == "SWAP"
-                or str(fill.get("instId", "")).upper().endswith("-SWAP")
-            )
-        ]
-    if fills:
-        raise ValueError(
-            f"{len(fills)} fill(s) occurred between archive and position snapshots; "
-            "rerun to reconcile the live position"
-        )
-    return {
-        "start": _stamp(archive_end_ms),
-        "end": snapshot["positions_as_of"],
-        "fills": 0,
-        "observed_fills": observed_fill_count,
-        "filtered_out_fills": observed_fill_count - len(fills),
-        "api_complete": True,
-    }
+    if not quality["complete_for_window"]:
+        raise ValueError("Could not verify fills through the live position snapshot")
+    return len(fills)
 
 
 def _quantity(value: object) -> Decimal:
@@ -230,7 +158,7 @@ def _set_total_r(instrument: str, trades: list[dict], snapshot: dict | None) -> 
         stop = _quantity(trade["sl_price"])
         initial_size = _quantity(trade["size"])
         risk = _quantity(trade.get("initial_risk_quote"))
-        archived_realized = _quantity(trade.get("realized_net_quote"))
+        verified_realized = _quantity(trade.get("realized_net_quote"))
         realized = _quantity(row.get("realizedPnl"))
         unrealized = _quantity(row.get("upl"))
         mark = _quantity(row.get("markPx"))
@@ -261,7 +189,7 @@ def _set_total_r(instrument: str, trades: list[dict], snapshot: dict | None) -> 
     if (
         abs(position_created - first_fill_ms) > 1_000
         or abs(average - entry) > max(Decimal("0.00000001"), abs(entry) * Decimal("0.000001"))
-        or not _same_quote_amount(realized, archived_realized)
+        or not _same_quote_amount(realized, verified_realized)
     ):
         trade["total_r_note"] = "position_lifecycle_or_realized_pnl_mismatch"
         return
@@ -287,12 +215,17 @@ def _set_total_r(instrument: str, trades: list[dict], snapshot: dict | None) -> 
     trade["total_r_note"] = "live_position_mark_and_verified_realized_bills"
 
 
-def _has_recent_activity(trade: dict, start_ms: int, end_ms: int) -> bool:
-    return (
-        start_ms <= int(trade["entry_ms"]) < end_ms
-        or (trade.get("exit_ms") is not None and start_ms <= int(trade["exit_ms"]) < end_ms)
-        or any(start_ms <= int(fill["time_ms"]) < end_ms for fill in trade["exit_fills"])
-    )
+def _last_fill_ms(trade: dict) -> int:
+    return max(int(fill["time_ms"]) for fill in (*trade["entry_fills"], *trade["exit_fills"]))
+
+
+def _recent_instruments(account: dict, start_ms: int) -> set[str]:
+    return {
+        str(fill["instId"])
+        for fill in account["fills"]
+        if int(fill["fillTime"]) >= start_ms
+        and (fill.get("instType") == "SWAP" or str(fill["instId"]).endswith("-SWAP"))
+    }
 
 
 def _view_window(
@@ -311,10 +244,10 @@ def _view_window(
         else asof_ms
     )
     if event_end < entry_ms or event_end > asof_ms:
-        raise ValueError("Trade event time is outside its archive window")
+        raise ValueError("Trade event time is outside the live report window")
     start_ms = bar_floor(bar, entry_ms) - pre_bars * bar_ms
     # A closed position stops its shaded exposure at exit, but market candles
-    # continue through the most recent complete bar at the archive snapshot.
+    # continue through the most recent complete bar at the market snapshot.
     current_open_ms = bar_floor(bar, asof_ms)
     fetch_asof_ms = asof_ms if include_incomplete else current_open_ms
     last_open_ms = current_open_ms if include_incomplete else current_open_ms - bar_ms
@@ -325,97 +258,14 @@ def _view_window(
     return start_ms, plot_end_ms, count, fetch_asof_ms
 
 
-def _metric_label(trade: dict) -> str:
-    return chart._single_trade_metric(trade)
-
-
-def _latest_market_time(env_file: Path, fallback_ms: int) -> int:
-    """Read the OKX server clock for the live candle snapshot."""
-    client = sync.client_from_env(env_file)
+def _latest_market_time(client: ReadOnlyOKXClient, positions_as_of_ms: int) -> int:
     rows = client.get("/api/v5/public/time", authenticated=False)
     if not rows or not str(rows[0].get("ts", "")).isdigit():
         raise ValueError("OKX public time response has no valid ts")
     market_ms = int(rows[0]["ts"])
-    if market_ms < fallback_ms:
-        raise ValueError(
-            f"OKX public time {market_ms} is older than archive timestamp {fallback_ms}"
-        )
+    if abs(market_ms - positions_as_of_ms) > MAX_SNAPSHOT_AGE_MS:
+        raise ValueError("OKX position snapshot is too old for the market snapshot")
     return market_ms
-
-
-def _archive_window(fills_db: Path, days: int) -> tuple[int, int, int, list[str]]:
-    with closing(sqlite3.connect(f"{fills_db.resolve().as_uri()}?mode=ro", uri=True)) as db:
-        db.row_factory = sqlite3.Row
-        end_ms = db.execute("SELECT MAX(end_ms) FROM coverage WHERE entity = 'fills'").fetchone()[0]
-        first_fill_ms = db.execute(
-            "SELECT MIN(timestamp_ms) FROM fills WHERE active = 1"
-        ).fetchone()[0]
-        if end_ms is None or first_fill_ms is None:
-            raise ValueError("The local fill archive is empty")
-        start_ms = int(end_ms) - days * DAY_MS
-        coverage = [
-            (int(row[0]), int(row[1]))
-            for row in db.execute("SELECT start_ms, end_ms FROM coverage WHERE entity = 'fills'")
-        ]
-        if _coverage_gaps(coverage, start_ms, int(end_ms)):
-            raise ValueError("The requested window has gaps in the fill archive")
-        # This visualizer reconstructs perp trades. The same OKX account may
-        # also contain spot fills from a separate market-making strategy (for
-        # example USDC-USDT), and validating those instruments can block a
-        # requested BTC perp render when their order archive is incomplete.
-        # Prefer the recorded OKX instType and retain the suffix fallback for
-        # older fill snapshots that predate that field.
-        instruments = [
-            str(row[0])
-            for row in db.execute(
-                "SELECT DISTINCT json_extract(payload_json, '$.instId') FROM fills "
-                "WHERE active = 1 AND timestamp_ms >= ? AND timestamp_ms < ? "
-                "AND (UPPER(COALESCE(json_extract(payload_json, '$.instType'), '')) = 'SWAP' "
-                "OR json_extract(payload_json, '$.instId') LIKE '%-SWAP') "
-                "ORDER BY 1",
-                (start_ms, int(end_ms)),
-            )
-            if row[0]
-        ]
-    return start_ms, int(end_ms), int(first_fill_ms), instruments
-
-
-def _views(trade: dict, asof_ms: int) -> list[tuple[str, str, int]]:
-    holding_ms = (
-        int(trade["exit_ms"])
-        if trade.get("status") == "closed" and trade.get("exit_ms") is not None
-        else asof_ms
-    ) - int(trade["entry_ms"])
-    setup = (
-        ("setup-5m-6h", "5m", 72) if holding_ms < 2 * 3_600_000 else ("setup-15m-24h", "15m", 96)
-    )
-    context = (
-        ("context-4h-16d", "4H", 96) if holding_ms >= 4 * DAY_MS else ("context-1h-4d", "1H", 96)
-    )
-    if holding_ms >= 6 * DAY_MS:
-        setup = ("setup-1h-48h", "1H", 48)
-    fitted = []
-    for name, bar, pre_bars in (setup, context):
-        pre_ms = pre_bars * BAR_MS[bar]
-        for candidate in BAR_ORDER[BAR_ORDER.index(bar) :]:
-            candidate_ms = BAR_MS[candidate]
-            candidate_pre_bars = (pre_ms + candidate_ms - 1) // candidate_ms
-            start_ms = bar_floor(candidate, int(trade["entry_ms"])) - (
-                candidate_pre_bars * candidate_ms
-            )
-            count = (bar_floor(candidate, asof_ms) - start_ms) // candidate_ms
-            if count <= MAX_VIEW_CANDLES:
-                prefix, _, pre_label = name.rpartition("-")
-                view_slug = (
-                    name
-                    if candidate == bar
-                    else f"{prefix.rsplit('-', 1)[0]}-{candidate.lower()}-{pre_label}"
-                )
-                fitted.append((view_slug, candidate, candidate_pre_bars))
-                break
-        else:
-            raise ValueError(f"No legible candle interval can cover {name} through now")
-    return fitted
 
 
 def _explicit_views(bars: list[str]) -> list[tuple[str, str, int]]:
@@ -427,40 +277,10 @@ def _stamp(ms: int) -> str:
     return datetime.fromtimestamp(ms / 1000, UTC).astimezone(TZ).strftime("%Y-%m-%d %H:%M:%S %z")
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for block in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
 def _private_output_directory(path: Path) -> Path:
-    if path.exists() and stat.S_IMODE(path.stat().st_mode) & 0o077:
+    if os.name != "nt" and path.exists() and stat.S_IMODE(path.stat().st_mode) & 0o077:
         raise ValueError(f"Output directory is not private (mode must be 700): {path}")
     return private_directory(path)
-
-
-def _load_candles(
-    instrument: str,
-    bar: str,
-    count: int,
-    fetch_asof_ms: int,
-    cache: Path,
-    *,
-    relay: str | None,
-    include_incomplete: bool = False,
-) -> list[dict]:
-    return load_or_fetch_candles(
-        instrument,
-        bar,
-        count,
-        fetch_asof_ms,
-        cache,
-        refresh=True,
-        relay=relay,
-        include_incomplete=include_incomplete,
-    )
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -470,24 +290,15 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--days", type=int, default=3)
     parser.add_argument(
-        "--data-dir",
-        type=Path,
-        default=DEFAULT_DATA_DIR,
-        help=f"private archive root (default: {DEFAULT_DATA_DIR})",
-    )
-    parser.add_argument(
         "--env-file",
         type=Path,
         default=DEFAULT_ENV_FILE,
         help=f"chmod 600 OKX credentials (default: {DEFAULT_ENV_FILE})",
     )
-    parser.add_argument(
-        "--import-from",
-        type=Path,
-        metavar="SOURCE_DIR",
-        help="one-time copy of an existing okx-analysis archive into an empty --data-dir",
-    )
     parser.add_argument("--output-dir", type=Path)
+    parser.add_argument(
+        "--latest", action="store_true", help="Render the most recently filled trade"
+    )
     views = parser.add_mutually_exclusive_group()
     views.add_argument(
         "--bars",
@@ -513,85 +324,98 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     parser = _parser()
     args = parser.parse_args(argv)
-    if args.days < 1:
-        parser.error("--days must be positive")
-    root = args.data_dir.expanduser().resolve()
-    if args.import_from is not None:
-        imported = migrate_data(args.import_from, root)
-        print(
-            f"IMPORTED: {imported.raw_files} raw snapshots, "
-            f"{imported.candle_files} candle caches -> {imported.destination_root}",
-            flush=True,
-        )
-    fills_db = root / "data" / "archive.sqlite3"
-    orders_db = root / "data" / "orders.sqlite3"
+    if not 1 <= args.days <= 89:
+        parser.error("--days must be between 1 and 89")
     requested_instruments = {inst.upper() for inst in args.instrument or []}
-    env_file = args.env_file.expanduser().resolve()
-    raw_path = None
-    snapshot = None
-    fill_gap_check = None
+    client = ReadOnlyOKXClient(Settings.from_env_file(args.env_file))
     for attempt in range(3):
-        raw_path = _refresh_account(root, env_file, args.days, datetime.now(UTC))
-        start_ms, end_ms, first_fill_ms, instruments = _archive_window(fills_db, args.days)
-        snapshot = _live_snapshot(raw_path, end_ms)
-        try:
-            allowed_gap_instruments = requested_instruments or set(instruments)
-            fill_gap_check = _verify_fill_gap(
-                env_file, end_ms, snapshot, allowed_instruments=allowed_gap_instruments
-            )
+        account = collect_account_data(client)
+        if _verify_fill_gap(client, account) == 0:
             break
-        except ValueError:
-            if attempt == 2:
-                raise
-            time.sleep(0.5)
-    if verified_raw_order_coverage(orders_db, start_ms, end_ms)["gaps"]:
-        raise ValueError("The requested window has gaps in verified account-wide order scans")
+        if attempt == 2:
+            raise ValueError(
+                "New OKX fills arrived during collection; rerun to reconcile positions"
+            )
+        time.sleep(0.5)
+
+    end_ms = account["window"].end_ms
+    start_ms = end_ms - args.days * DAY_MS
+    instruments = _recent_instruments(account, start_ms)
     if not instruments:
-        raise ValueError("No fill activity in the requested archive window")
-    unknown_instruments = requested_instruments.difference(instruments)
+        raise ValueError("No OKX swap fills in the requested window")
+    unknown_instruments = requested_instruments - instruments
     if unknown_instruments:
         parser.error("No recent fill activity for: " + ", ".join(sorted(unknown_instruments)))
-    market_asof_ms = _latest_market_time(env_file, end_ms)
-    prepared = []
-    reconciliations = []
-    for instrument in instruments:
-        recent = load_timeline(orders_db, fills_db, instrument, start_ms, end_ms)
-        if not recent["quality"]["reconstruction_complete"]:
-            raise ValueError(f"Incomplete recent trade reconstruction for {instrument}")
-        history = load_timeline(orders_db, fills_db, instrument, first_fill_ms, end_ms)
-        reconciliations.append(
-            _reconcile_position_snapshot(instrument, history["trades"], snapshot["positions"])
+    instruments = requested_instruments or instruments
+    if args.latest:
+        latest_fill = max(
+            (row for row in account["fills"] if row["instId"] in instruments),
+            key=lambda row: (int(row["fillTime"]), int(row["billId"])),
         )
-        _set_total_r(instrument, history["trades"], snapshot)
-        trades = [
-            trade for trade in history["trades"] if _has_recent_activity(trade, start_ms, end_ms)
-        ]
-        if not requested_instruments or instrument in requested_instruments:
-            prepared.append((instrument, trades))
+        instruments = {latest_fill["instId"]}
+
+    positions_as_of_ms = account["positions_as_of_ms"]
+    positions_as_of = _stamp(positions_as_of_ms)
+    snapshot = {"positions": account["positions"], "positions_as_of": positions_as_of}
+    prepared = []
+    for instrument in sorted(instruments):
+        trades, omissions = reconstruct_trades(account, instrument, start_ms)
+        if omissions:
+            kinds = ", ".join(sorted({row["kind"] for row in omissions}))
+            raise ValueError(f"Incomplete live trade reconstruction for {instrument}: {kinds}")
+        _reconcile_position_snapshot(instrument, trades, snapshot["positions"])
+        _set_total_r(instrument, trades, snapshot)
+        prepared.extend((instrument, trade) for trade in trades if _last_fill_ms(trade) >= start_ms)
+    if not prepared:
+        raise ValueError("No trades reconstructed from recent OKX fills")
+    if args.latest:
+        prepared = [max(prepared, key=lambda item: _last_fill_ms(item[1]))]
+
+    market_asof_ms = _latest_market_time(client, positions_as_of_ms)
+    view_specs = _explicit_views(args.bars) if args.bars else STRUCTURE_VIEWS
+    trade_views = []
+    candle_counts: dict[tuple[str, str], int] = {}
+    for instrument, trade in prepared:
+        views = []
+        skipped = []
+        for view_slug, bar, pre_bars in view_specs:
+            try:
+                plot_start, plot_end, count, _ = _view_window(
+                    trade, bar, pre_bars, market_asof_ms, include_incomplete=True
+                )
+            except ViewLengthError as exc:
+                skipped.append({"name": view_slug, "bar": bar, "reason": str(exc)})
+                continue
+            views.append((view_slug, bar, pre_bars, plot_start, plot_end, count))
+            key = (instrument, bar)
+            candle_counts[key] = max(candle_counts.get(key, 0), count)
+        if not views:
+            raise ValueError(f"No requested candle window fits trade {trade['order_id']}")
+        trade_views.append((instrument, trade, views, skipped))
+
+    market_candles = {
+        (instrument, bar): fetch_candles(
+            instrument, bar, count, market_asof_ms, relay=args.relay, include_incomplete=True
+        )
+        for (instrument, bar), count in candle_counts.items()
+    }
     end_key = datetime.fromtimestamp(end_ms / 1000, UTC).astimezone(TZ).strftime("%Y%m%dT%H%M%S%z")
     output_dir = (
-        args.output_dir or root / "reports" / "trade_rr" / f"recent-{args.days}d-{end_key}"
+        args.output_dir or DEFAULT_REPORT_DIR / f"recent-{args.days}d-{end_key}"
     ).resolve()
     _private_output_directory(output_dir)
     manifest: dict = {
-        "selection": "opening or closing fill in trailing archive window; end exclusive",
+        "selection": "latest fill" if args.latest else "opening or closing fill in live window",
         "view_selection": "bars" if args.bars else "structure",
         "requested_bars": list(dict.fromkeys(args.bars)) if args.bars else None,
         "requested_instruments": sorted(requested_instruments) if requested_instruments else None,
         "window_start": _stamp(start_ms),
-        "archive_asof": _stamp(end_ms),
+        "account_asof": _stamp(end_ms),
         "market_asof": _stamp(market_asof_ms),
         "account_sources": {
-            "fills_db": str(fills_db),
-            "fills_db_sha256": _sha256(fills_db),
-            "orders_db": str(orders_db),
-            "orders_db_sha256": _sha256(orders_db),
-            "mode": "live_refreshed",
-            "position_snapshot": snapshot["raw_path"],
-            "position_snapshot_sha256": snapshot["raw_sha256"],
-            "positions_as_of": snapshot["positions_as_of"],
-            "fill_gap_check": fill_gap_check,
-            "position_reconciliation": reconciliations,
+            "mode": "live",
+            "positions_as_of": positions_as_of,
+            "position_reconciled": True,
         },
         "interpretation": {
             "bands": (
@@ -601,14 +425,13 @@ def main(argv: list[str] | None = None) -> None:
                 "right margin as a price-range guide, not a verified future holding period. "
                 "Bands do not verify that child orders stayed active or unchanged."
             ),
-            "markers": "Exit diamonds mark actual fills grouped by order and price",
+            "markers": "Exit diamonds mark actual TP layers and logical stop exits",
             "guides": "Full-width dashed levels are price references, not live order durations",
             "r": (
                 "R labels appear only after an exit fill and use original planned quote risk. "
                 "Closed trades show final verified net R. A sole live parent with an exit fill "
                 "shows (verified realized net plus OKX snapshot unrealized PnL) / original "
-                "risk at positions_as_of; future exit costs are excluded. Missing or ambiguous "
-                "evidence after an exit gives R UNAVAILABLE."
+                "risk at positions_as_of. The chart hides R when the evidence is insufficient."
             ),
             "candles": (
                 "The current forming OKX candle is included through market_asof. Candle "
@@ -618,11 +441,11 @@ def main(argv: list[str] | None = None) -> None:
         "trades": [],
     }
     index = [
-        f"# Recent {args.days}-day trades",
+        "# Latest OKX trade" if args.latest else f"# Recent {args.days}-day trades",
         "",
         f"Account window: {_stamp(start_ms)} to {_stamp(end_ms)} (end exclusive).",
         f"Market candles fetched through {_stamp(market_asof_ms)}.",
-        (f"OKX positions verified at {snapshot['positions_as_of']}."),
+        f"OKX positions reconciled at {positions_as_of}.",
         (
             "One position per image. Paired bands show recorded TP/SL price distances; "
             "their shared opacity fades on partial exits and stops after a full exit. "
@@ -632,136 +455,92 @@ def main(argv: list[str] | None = None) -> None:
             "are price references rather than proof of a live order at entry."
         ),
         (
-            "R is hidden until an exit fills. For a partially closed position, displayed R "
-            "is marked to the verified position snapshot, not the last plotted candle."
+            "After an exit, the chart displays R when OKX evidence supports it. Open-position R "
+            "uses the verified position snapshot."
         ),
         "Structure views show four 15m, two 1H and two 4H pre-entry windows.",
-        "Each chart stops at its last complete candle; OKX 1D closes at Beijing midnight.",
+        "Charts include the forming candle. OKX 1D closes at Beijing midnight.",
         "",
     ]
-    for instrument, trades in prepared:
-        for trade in trades:
-            local_entry = datetime.fromtimestamp(trade["entry_ms"] / 1000, UTC).astimezone(TZ)
-            slug = f"{local_entry:%Y%m%dT%H%M%S}-{trade['order_id']}"
-            trade_dir = output_dir / instrument.lower() / slug
-            private_directory(trade_dir)
-            item = {
-                "instrument": instrument,
-                "order_id": trade["order_id"],
-                "entry_time": _stamp(trade["entry_ms"]),
-                "exit_time": _stamp(trade["exit_ms"]) if trade["exit_ms"] else None,
-                "side": trade["side"],
-                "status": trade["status"],
-                "metric": _metric_label(trade),
-                "size": trade["size"],
-                "remaining_size": trade["remaining_size"],
-                "total_r": trade["total_r"],
-                "total_r_note": trade["total_r_note"],
-                "total_r_asof": trade["total_r_asof"],
-                "total_pnl_quote": trade["total_pnl_quote"],
-                "realized_net_quote": trade.get("realized_net_quote"),
-                "unrealized_pnl_quote": trade["unrealized_pnl_quote"],
-                "realized_price_r": trade["realized_price_r"],
-                "net_r": trade["net_r"],
-                "plan_provenance": trade["plan_provenance"],
-                "entry_price": trade["entry_price"],
-                "tp_price": trade["tp_price"],
-                "recorded_sl_reference": trade["sl_price"],
-                "plan_first_observed_ms": trade["plan_first_observed_ms"],
-                "tp_orders": trade["tp_orders"],
-                "sl_orders": trade["sl_orders"],
-                "entry_fills": trade["entry_fills"],
-                "exit_fills": trade["exit_fills"],
-                "views": [],
-                "skipped_views": [],
-            }
-            view_specs = _explicit_views(args.bars) if args.bars else STRUCTURE_VIEWS
-            for view_slug, bar, pre_bars in view_specs:
-                try:
-                    plot_start, plot_end, count, fetch_asof = _view_window(
-                        trade,
-                        bar,
-                        pre_bars,
-                        market_asof_ms,
-                        include_incomplete=True,
-                    )
-                except ViewLengthError as exc:
-                    item["skipped_views"].append(
-                        {
-                            "name": view_slug,
-                            "bar": bar,
-                            "reason": str(exc),
-                        }
-                    )
-                    print(f"SKIPPED {instrument} {slug} {bar}: {exc}", flush=True)
-                    continue
-                cache = (
-                    root
-                    / "data"
-                    / "market_candles"
-                    / "recent_trade_rr"
-                    / slug
-                    / f"{view_slug}.json"
-                )
-                candles = _load_candles(
-                    instrument,
-                    bar,
-                    count,
-                    fetch_asof,
-                    cache,
-                    relay=args.relay,
-                    include_incomplete=True,
-                )
-                image_path = trade_dir / f"{view_slug}.png"
-                chart.render_chart(
-                    instrument,
-                    bar,
-                    plot_start,
-                    plot_end,
-                    candles,
-                    [trade],
-                    image_path,
-                    aspect="1:1",
-                    candle_anchor="close",
-                    single_trade=True,
-                    view_label=f"PRE {view_slug.rsplit('-', 1)[-1].upper()}",
-                    evidence_end_ms=(
-                        int(trade["exit_ms"]) if trade["status"] == "closed" else market_asof_ms
-                    ),
-                )
-                image_path.chmod(0o600)
-                item["views"].append(
-                    {
-                        "name": view_slug,
-                        "bar": bar,
-                        "pre_bars": pre_bars,
-                        "candle_count": len(candles),
-                        "first_candle_open": _stamp(candles[0]["ts"]),
-                        "last_complete_close": _stamp(candles[-1]["ts"] + BAR_MS[bar]),
-                        "cache": str(cache),
-                        "cache_sha256": _sha256(cache),
-                        "image": str(image_path),
-                        "image_sha256": _sha256(image_path),
-                    }
-                )
-                print(image_path, flush=True)
-            manifest["trades"].append(item)
-            index.extend(
-                [
-                    f"## {instrument} | {local_entry:%m-%d %H:%M} | "
-                    f"{trade['side'].upper()}" + (f" | {item['metric']}" if item["metric"] else ""),
-                    "",
-                    f"Order `{trade['order_id']}` | entry `{trade['entry_price']}` | "
-                    f"recorded TP `{trade['tp_price']}` | SL reference `{trade['sl_price']}`",
-                    "",
-                    *(
-                        f"![{view['name']}]({Path(view['image']).relative_to(output_dir).as_posix()})"
-                        for view in item["views"]
-                    ),
-                    *(f"Skipped {view['bar']}: {view['reason']}" for view in item["skipped_views"]),
-                    "",
-                ]
+    for instrument, trade, views, skipped in trade_views:
+        local_entry = datetime.fromtimestamp(trade["entry_ms"] / 1000, UTC).astimezone(TZ)
+        slug = f"{local_entry:%Y%m%dT%H%M%S}-{trade['order_id']}"
+        trade_dir = output_dir / instrument.lower() / slug
+        private_directory(trade_dir)
+        item = {
+            "instrument": instrument,
+            "order_id": trade["order_id"],
+            "entry_time": _stamp(trade["entry_ms"]),
+            "exit_time": _stamp(trade["exit_ms"]) if trade["exit_ms"] else None,
+            "side": trade["side"],
+            "status": trade["status"],
+            "metric": chart._single_trade_metric(trade),
+            "size": trade["size"],
+            "remaining_size": trade["remaining_size"],
+            "total_r": trade["total_r"],
+            "total_r_note": trade["total_r_note"],
+            "total_r_asof": trade["total_r_asof"],
+            "total_pnl_quote": trade["total_pnl_quote"],
+            "realized_net_quote": trade.get("realized_net_quote"),
+            "unrealized_pnl_quote": trade["unrealized_pnl_quote"],
+            "realized_price_r": trade["realized_price_r"],
+            "net_r": trade["net_r"],
+            "plan_provenance": trade["plan_provenance"],
+            "entry_price": trade["entry_price"],
+            "tp_price": trade["tp_price"],
+            "recorded_sl_reference": trade["sl_price"],
+            "views": [],
+            "skipped_views": skipped,
+        }
+        for view_slug, bar, pre_bars, plot_start, plot_end, count in views:
+            candles = market_candles[(instrument, bar)][-count:]
+            image_path = trade_dir / f"{view_slug}.png"
+            chart.render_chart(
+                instrument,
+                bar,
+                plot_start,
+                plot_end,
+                candles,
+                [trade],
+                image_path,
+                aspect="1:1",
+                candle_anchor="close",
+                single_trade=True,
+                view_label=f"PRE {view_slug.rsplit('-', 1)[-1].upper()}",
+                evidence_end_ms=(
+                    int(trade["exit_ms"]) if trade["status"] == "closed" else market_asof_ms
+                ),
             )
+            image_path.chmod(0o600)
+            item["views"].append(
+                {
+                    "name": view_slug,
+                    "bar": bar,
+                    "pre_bars": pre_bars,
+                    "candle_count": len(candles),
+                    "first_candle_open": _stamp(candles[0]["ts"]),
+                    "current_candle_open": _stamp(candles[-1]["ts"]),
+                    "image": str(image_path),
+                }
+            )
+            print(image_path, flush=True)
+        manifest["trades"].append(item)
+        index.extend(
+            [
+                f"## {instrument} | {local_entry:%m-%d %H:%M} | "
+                f"{trade['side'].upper()}" + (f" | {item['metric']}" if item["metric"] else ""),
+                "",
+                f"Order `{trade['order_id']}` | entry `{trade['entry_price']}` | "
+                f"recorded TP `{trade['tp_price']}` | SL reference `{trade['sl_price']}`",
+                "",
+                *(
+                    f"![{view['name']}]({Path(view['image']).relative_to(output_dir).as_posix()})"
+                    for view in item["views"]
+                ),
+                *(f"Skipped {view['bar']}: {view['reason']}" for view in item["skipped_views"]),
+                "",
+            ]
+        )
     manifest_path = output_dir / "manifest.json"
     write_private_text(manifest_path, json.dumps(manifest, indent=2) + "\n")
     write_private_text(output_dir / "index.md", "\n".join(index) + "\n")
